@@ -125,6 +125,7 @@
   function mergeCollection(posts) {
     if (!collection) return;
     for (const [id,post] of posts) {
+      if (collection.done.has(id)) continue;
       const previous = collection.posts.get(id);
       if (previous && !previous.truncated && post.truncated) continue;
       if (!previous && collection.posts.size >= COLLECTION_LIMIT) { collection.full=true; continue; }
@@ -162,7 +163,7 @@
           const response=await send(payload,key);
           if(response.duplicate)run.updated++;else run.created++;
           saved.add(id);
-          if(collection?.path===path)collection.posts.delete(payload.postId);
+          if(collection?.path===path){collection.posts.delete(payload.postId);collection.done.add(payload.postId);}
         } catch(error) {
           run.failed++;
           run.error=error.message;
@@ -173,7 +174,7 @@
       }
     } finally {
       const remaining=run.total-run.processed;
-      lastResult='新規 '+run.created+'件・更新 '+run.updated+'件・失敗 '+run.failed+'件・未送信 '+remaining+'件'+(snapshot.skipped?'（取得不可 '+snapshot.skipped+'件）':'')+(run.error?'｜'+run.error:'');
+      if(location.pathname===path)lastResult='新規 '+run.created+'件・更新 '+run.updated+'件・失敗 '+run.failed+'件・未送信 '+remaining+'件'+(snapshot.skipped?'（取得不可 '+snapshot.skipped+'件）':'')+(run.error?'｜'+run.error:'');
       bulk=null;repaint();
     }
   }
@@ -193,7 +194,7 @@
         event.preventDefault();event.stopPropagation();
         if(!event.isTrusted||bulk)return;
         if(collection){collection=null;lastResult='手動収集を終了しました（未送信の一時データは破棄）';}
-        else {collection={path:location.pathname,posts:new Map(),full:false};lastResult='手動でスクロールしてください。表示済みの投稿を一時収集します。';}
+        else {collection={path:location.pathname,posts:new Map(),done:new Set(),full:false};lastResult='手動でスクロールしてください。表示済みの投稿を一時収集します。';}
         schedule();
       });
       button('cancel',event=>{event.preventDefault();event.stopPropagation();if(event.isTrusted&&bulk){bulk.cancelled=true;schedule();}});
@@ -228,9 +229,9 @@
     if(!origin){document.getElementById(PANEL_ID)?.remove();document.querySelectorAll('.'+BUTTON_CLASS).forEach(n=>n.remove());return;}
     // Collect only after the user explicitly enables temporary manual-scroll collection.
     // No scrolling, clicking, or network activity is generated here.
-    const displayed=collectDisplayed(origin);
-    if(collection&&!bulk)mergeCollection(displayed.posts);
-    ensurePanel(origin,displayed.posts.size);
+    const candidates=new Set([...document.querySelectorAll('article[data-testid="tweet"]')].map(identity).filter(Boolean).map(p=>p.postId));
+    if(collection&&!bulk)mergeCollection(collectDisplayed(origin).posts);
+    ensurePanel(origin,candidates.size);
     for(const article of document.querySelectorAll('article[data-testid="tweet"]')) {
       const id=identity(article);
       const existing=article.querySelector('.'+BUTTON_CLASS);
