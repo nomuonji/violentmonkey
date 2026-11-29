@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         My Portal X Saved Posts
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      1.6.1
+// @version      1.6.2
 // @description  Manually save displayed X likes/bookmarks to your private My Portal inbox.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -65,12 +65,14 @@
   let lastResult = '';
   let panelPath = '';
   let collection = null;
-  const COLLECTION_LIMIT = 200;
+  const COLLECTION_LIMIT = 2000;
+  const RESPONSE_CACHE_LIMIT = 2000;
+  const RECEIPT_LIMIT = 2000;
   const responseCache=new Map();
   const receipts=new Map();
   let companionStatus=null;
   document.addEventListener('mp-x-normal-response-status-v1',event=>{
-    try{if(typeof event.detail!=='string'||event.detail.length>4096)return;const v=JSON.parse(event.detail);if(v?.version==='1.1.0'&&v.counts){companionStatus=v;schedule();}}catch{}
+    try{if(typeof event.detail!=='string'||event.detail.length>4096)return;const v=JSON.parse(event.detail);if(['1.1.0','1.1.1'].includes(v?.version)&&v.counts){companionStatus=v;schedule();}}catch{}
   });
   const RESPONSE_EVENT='mp-x-normal-response-v1';
   document.addEventListener(RESPONSE_EVENT,event=>{
@@ -85,7 +87,7 @@
         if(old?.textSourceField?.startsWith('note_tweet')&&!item.textSourceField.startsWith('note_tweet'))continue;
         responseCache.delete(key);responseCache.set(key,item);
       }
-      while(responseCache.size>400)responseCache.delete(responseCache.keys().next().value);
+      while(responseCache.size>RESPONSE_CACHE_LIMIT)responseCache.delete(responseCache.keys().next().value);
       schedule();
     }catch{}
   });
@@ -330,7 +332,7 @@
     if (GM_getValue(KEY,'')!==key) return;
     saved.set(id,response.duplicate?'existing':'new');
     receipts.set(id,{sentField:payload.provenance?.textSourceField||'dom',sentLength:payload.text.length,verification:response.verification?.version===1?response.verification:null});
-    while(receipts.size>400)receipts.delete(receipts.keys().next().value);
+    while(receipts.size>RECEIPT_LIMIT)receipts.delete(receipts.keys().next().value);
   }
   function runSummary(run) {
     return '新規保存 '+run.created+'件｜既存登録済み '+run.updated+'件｜失敗 '+run.failed+'件';
@@ -407,7 +409,7 @@
   }
 
   function diagnosticText(origin){
-    const lines=['同期 v1.6.1｜補助 '+(companionStatus?.version||'未確認'),'選択中：'+(origin||'判別不能')+'｜経路 '+location.pathname];
+    const lines=['同期 v1.6.2｜補助 '+(companionStatus?.version||'未確認'),'選択中：'+(origin||'判別不能')+'｜経路 '+location.pathname];
     if(companionStatus){
       for(const op of ['Bookmarks','Likes']){
         const c=companionStatus.counts?.[op]||{};
