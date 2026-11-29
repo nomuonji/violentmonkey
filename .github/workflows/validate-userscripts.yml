@@ -36,3 +36,6 @@ jobs:
 
       - name: Test saved-post batching
         run: node --test tests/x-my-portal-batch.test.js
+
+      - name: Test timeline text research selection
+        run: node --test tests/x-my-portal-research.test.js
