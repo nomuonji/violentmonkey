@@ -138,6 +138,7 @@ Xのタイムライン上で投稿を日本語へ翻訳し、選択した英単�
 - Source: [`scripts/x-my-portal-capture.user.js`](./scripts/x-my-portal-capture.user.js)
 - Install / update: https://raw.githubusercontent.com/nomuonji/violentmonkey/main/scripts/x-my-portal-capture.user.js
 - Xのいいね・ブックマーク一覧に「＋ Portal」を表示します。押した投稿の表示済みデータだけをMy Portalへ保存します。自動スクロール・自動クリック・X API通信・X認証情報の読み取りはありません。元のいいね・ブックマークは変更しません。
+- 一覧右下の「一括同期（N件）」で、現在DOMに表示されている投稿をまとめて保存できます。「手動スクロール収集」を開始すると、手動でスクロールして表示した投稿をページ内メモリに最大200件一時保持し、一括同期できます。自動スクロールや追加取得はしません。取得不可・保存失敗・未送信を表示し、停止ボタンで未送信分を止められます。ページ移動・再読み込み・収集終了時は未送信の一時データを破棄します。
 - 初回はMy Portalの [/social-archive](https://my-portal-agent.netlify.app/social-archive) にある受信箱で専用送信キーを発行し、Violentmonkeyのメニューで設定してください。省略本文は省略として保存します。キーは公開リポジトリに保存しないでください。
 - Xの表示構造が変わるとボタンや取得項目に影響する可能性があります。利用規約に従って使用してください。
 

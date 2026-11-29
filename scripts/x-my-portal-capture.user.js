@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         My Portal X Saved Posts
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      1.0.0
+// @version      1.1.0
 // @description  Manually save displayed X likes/bookmarks to your private My Portal inbox.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -24,6 +24,12 @@
   const BUTTON_CLASS = 'mp-x-saved-capture';
   const saved = new Set();
   const pending = new Set();
+  const PANEL_ID = 'mp-x-bulk-sync';
+  let bulk = null;
+  let lastResult = '';
+  let panelPath = '';
+  let collection = null;
+  const COLLECTION_LIMIT = 200;
   function source() {
     const path = location.pathname.replace(/\/$/, '');
     if (path === '/i/bookmarks' || /^\/i\/bookmarks\/[A-Za-z0-9_-]+$/.test(path)) return 'bookmarks';
@@ -36,10 +42,11 @@
     const key = value.trim();
     if (!KEY_RE.test(key)) { alert('送信キーの形式が正しくありません'); return false; }
     GM_setValue(KEY, key);
+    saved.clear();
     return true;
   }
   GM_registerMenuCommand('My Portal X保存：送信キー設定', setKey);
-  GM_registerMenuCommand('My Portal X保存：送信キー削除', () => GM_setValue(KEY, ''));
+  GM_registerMenuCommand('My Portal X保存：送信キー削除', () => { GM_setValue(KEY, ''); saved.clear(); });
   GM_registerMenuCommand('My Portal X保存：受信箱を開く', () => window.open('https://my-portal-agent.netlify.app/social-archive', '_blank', 'noopener,noreferrer'));
   // Only the outer post. Never expand a quoted card or click "Show more".
   const own = (article, node) => node.closest('article') === article && !node.closest('div[role="link"]');
@@ -93,22 +100,138 @@
       data:JSON.stringify(payload),
       onload:r=>{
         let data;try{data=JSON.parse(r.responseText);}catch{reject(Error('受信APIが未公開か、応答形式が不正です'));return;}
-        if(r.status===401){reject(Error('送信キーが無効です。再設定してください'));return;}
-        if(r.status<200||r.status>=300||data.ok!==true||data.postId!==payload.postId){reject(Error(data.error||'HTTP '+r.status));return;}
+        if(r.status===401){reject(Object.assign(Error('送信キーが無効です。再設定してください'),{status:401}));return;}
+        if(r.status<200||r.status>=300||data.ok!==true||data.postId!==payload.postId){reject(Object.assign(Error(data.error||'HTTP '+r.status),{status:r.status}));return;}
         resolve(data);
       },
       onerror:()=>reject(Error('My Portalとの通信に失敗しました')),
       ontimeout:()=>reject(Error('通信がタイムアウトしました'))
     }));
   }
+
+  // Snapshot the articles that X has already rendered, without fetching or navigating.
+  function collectDisplayed(origin) {
+    const result = new Map();
+    let skipped = 0;
+    for (const article of document.querySelectorAll('article[data-testid="tweet"]')) {
+      try {
+        const post = extract(article,origin);
+        const previous = result.get(post.postId);
+        if (!previous || (previous.truncated && !post.truncated)) result.set(post.postId,post);
+      } catch { skipped++; }
+    }
+    return {posts:result,skipped};
+  }
+  function mergeCollection(posts) {
+    if (!collection) return;
+    for (const [id,post] of posts) {
+      if (collection.done.has(id)) continue;
+      const previous = collection.posts.get(id);
+      if (previous && !previous.truncated && post.truncated) continue;
+      if (!previous && collection.posts.size >= COLLECTION_LIMIT) { collection.full=true; continue; }
+      collection.posts.set(id,post);
+    }
+  }
+  function updateText(node,text) {
+    if (node.textContent !== text) node.textContent=text;
+  }
+  function repaint() {
+    for (const button of document.querySelectorAll('.'+BUTTON_CLASS)) paint(button,button.dataset.capture);
+    schedule();
+  }
+  async function bulkSync(event) {
+    event.preventDefault(); event.stopPropagation();
+    if (!event.isTrusted || bulk || pending.size) return;
+    const origin=source();
+    if (!origin) return;
+    const path=location.pathname;
+    const snapshot=collectDisplayed(origin);
+    mergeCollection(snapshot.posts);
+    const posts=[...(collection?.posts || snapshot.posts).values()];
+    if (!posts.length) {lastResult='保存対象の投稿がありません';schedule();return;}
+    if (!KEY_RE.test(String(GM_getValue(KEY,'')||''))&&!setKey()) return;
+    const key=String(GM_getValue(KEY,''));
+    const run={path,origin,total:posts.length,processed:0,created:0,updated:0,failed:0,cancelled:false,error:''};
+    bulk=run; lastResult=''; repaint();
+    // Sequential requests go only to My Portal. No automatic retries or X requests.
+    try {
+      for (const payload of posts) {
+        if (run.cancelled || location.pathname!==path || source()!==origin || GM_getValue(KEY,'')!==key) break;
+        const id=origin+':'+payload.postId;
+        pending.add(id);repaint();
+        try {
+          const response=await send(payload,key);
+          if(response.duplicate)run.updated++;else run.created++;
+          saved.add(id);
+          if(collection?.path===path){collection.posts.delete(payload.postId);collection.done.add(payload.postId);}
+        } catch(error) {
+          run.failed++;
+          run.error=error.message;
+          // Stop on transport, authentication, server or unexpected errors; leave unsent posts intact.
+          if (error.status!==400) {run.processed++;break;}
+        } finally {pending.delete(id);repaint();}
+        run.processed++;repaint();
+      }
+    } finally {
+      const remaining=run.total-run.processed;
+      if(location.pathname===path)lastResult='新規 '+run.created+'件・更新 '+run.updated+'件・失敗 '+run.failed+'件・未送信 '+remaining+'件'+(snapshot.skipped?'（取得不可 '+snapshot.skipped+'件）':'')+(run.error?'｜'+run.error:'');
+      bulk=null;repaint();
+    }
+  }
+  function ensurePanel(origin, count) {
+    let panel=document.getElementById(PANEL_ID);
+    if(!panel){
+      panel=document.createElement('section');panel.id=PANEL_ID;
+      panel.style.cssText='position:fixed;right:18px;bottom:90px;z-index:9999;max-width:min(360px,90vw);padding:10px;border-radius:14px;background:#15202b;color:#fff;box-shadow:0 4px 20px #0005;font:13px/1.5 system-ui,sans-serif;';
+      const row=document.createElement('div');row.style.cssText='display:flex;flex-wrap:wrap;gap:6px;align-items:center;';
+      const button=(name,fn)=>{
+        const b=document.createElement('button');b.type='button';b.dataset.action=name;
+        b.style.cssText='background:#f5f8fa;color:#15202b;border:0;border-radius:18px;padding:6px 10px;font:600 13px system-ui;cursor:pointer;';
+        b.addEventListener('click',fn);row.appendChild(b);return b;
+      };
+      button('sync',bulkSync);
+      button('collect',event=>{
+        event.preventDefault();event.stopPropagation();
+        if(!event.isTrusted||bulk)return;
+        if(collection){collection=null;lastResult='手動収集を終了しました（未送信の一時データは破棄）';}
+        else {collection={path:location.pathname,posts:new Map(),done:new Set(),full:false};lastResult='手動でスクロールしてください。表示済みの投稿を一時収集します。';}
+        schedule();
+      });
+      button('cancel',event=>{event.preventDefault();event.stopPropagation();if(event.isTrusted&&bulk){bulk.cancelled=true;schedule();}});
+      const detail=document.createElement('div');detail.dataset.role='status';detail.setAttribute('aria-live','polite');detail.style.cssText='margin-top:6px;overflow-wrap:anywhere;';
+      panel.append(row,detail);document.body.appendChild(panel);
+    }
+    const sync=panel.querySelector('[data-action="sync"]');
+    const collect=panel.querySelector('[data-action="collect"]');
+    const cancel=panel.querySelector('[data-action="cancel"]');
+    const detail=panel.querySelector('[data-role="status"]');
+    const total=collection?collection.posts.size:count;
+    updateText(sync,bulk?'同期中 '+bulk.processed+'/'+bulk.total:'一括同期（'+total+'件）');
+    sync.disabled=Boolean(bulk)||pending.size>0||!total;
+    collect.disabled=Boolean(bulk);
+    updateText(collect,collection?'手動収集を終了':'手動スクロール収集');
+    cancel.hidden=!bulk;cancel.disabled=Boolean(bulk?.cancelled);
+    updateText(cancel,bulk?.cancelled?'停止中…':'停止');
+    updateText(detail,bulk?'新規 '+bulk.created+'件・更新 '+bulk.updated+'件・失敗 '+bulk.failed+'件':(collection?'手動収集 '+total+'/'+COLLECTION_LIMIT+'件'+(collection.full?'（上限到達）':'')+'。'+(lastResult?' '+lastResult:''):(lastResult||'現在表示されている投稿を保存（Xへの追加通信なし）')));
+  }
+
   function paint(button,id) {
-    button.disabled=pending.has(id);
-    button.textContent=pending.has(id)?'保存中…':saved.has(id)?'Portal ✓':'＋ Portal';
+    button.disabled=Boolean(bulk)||pending.has(id);
+    updateText(button,pending.has(id)?'保存中…':saved.has(id)?'Portal ✓':'＋ Portal');
     button.title=saved.has(id)?'My Portalに保存済み（再保存可能）':'表示中の投稿をMy Portalへ保存';
   }
   function scan() {
     const origin=source();
-    if(!origin){document.querySelectorAll('.'+BUTTON_CLASS).forEach(n=>n.remove());return;}
+    if(panelPath!==location.pathname){
+      if(bulk)bulk.cancelled=true;
+      collection=null;lastResult='';panelPath=location.pathname;
+    }
+    if(!origin){document.getElementById(PANEL_ID)?.remove();document.querySelectorAll('.'+BUTTON_CLASS).forEach(n=>n.remove());return;}
+    // Collect only after the user explicitly enables temporary manual-scroll collection.
+    // No scrolling, clicking, or network activity is generated here.
+    const candidates=new Set([...document.querySelectorAll('article[data-testid="tweet"]')].map(identity).filter(Boolean).map(p=>p.postId));
+    if(collection&&!bulk)mergeCollection(collectDisplayed(origin).posts);
+    ensurePanel(origin,candidates.size);
     for(const article of document.querySelectorAll('article[data-testid="tweet"]')) {
       const id=identity(article);
       const existing=article.querySelector('.'+BUTTON_CLASS);
@@ -124,15 +247,16 @@
       paint(button,composite);
       button.addEventListener('click',async event=>{
         event.preventDefault();event.stopPropagation();
+        if(!event.isTrusted || bulk)return;
         const current=source();const fresh=identity(article);
         if(current!==origin||fresh?.postId!==id.postId||pending.has(composite))return;
         if(!KEY_RE.test(String(GM_getValue(KEY,'')||''))&&!setKey())return;
         let payload;
         try{payload=extract(article,current);}catch(e){alert(e.message);return;}
-        pending.add(composite);paint(button,composite);
+        pending.add(composite);paint(button,composite);schedule();
         try{await send(payload,String(GM_getValue(KEY,'')));saved.add(composite);}
         catch(e){alert('My Portal：'+e.message);}
-        finally{pending.delete(composite);paint(button,composite);const live=article.querySelector('.'+BUTTON_CLASS);if(live?.dataset.capture===composite)paint(live,composite);}
+        finally{pending.delete(composite);paint(button,composite);const live=article.querySelector('.'+BUTTON_CLASS);if(live?.dataset.capture===composite)paint(live,composite);schedule();}
       });
       group.appendChild(button);
     }
@@ -141,5 +265,6 @@
   function schedule(){if(queued)return;queued=true;requestAnimationFrame(()=>{queued=false;scan();});}
   new MutationObserver(schedule).observe(document.body,{childList:true,subtree:true});
   window.addEventListener('popstate',schedule);
+  window.addEventListener('scroll',()=>{if(collection&&!bulk)schedule();},{passive:true,capture:true});
   schedule();
 })();
