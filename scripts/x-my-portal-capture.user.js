@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         My Portal X Saved Posts
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      1.2.0
+// @version      1.3.0
 // @description  Manually save displayed X likes/bookmarks to your private My Portal inbox.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -79,6 +79,73 @@
     const m = /^\/([A-Za-z0-9_]{1,15})\/status\/(\d{1,24})\/?$/.exec(url.pathname);
     return m ? {handle:m[1],postId:m[2],postedAt:time.getAttribute('datetime')} : null;
   }
+
+  function typedMedia(root,accept) {
+    const items=[];
+    for(const n of root.querySelectorAll('[data-testid="tweetPhoto"] img, video[poster], video')){
+      if(!accept(n))continue;
+      const isVideo=n.tagName==='VIDEO';
+      const url=isVideo?n.poster:n.currentSrc||n.src;
+      const videoUrl=isVideo?(n.currentSrc||n.src||''):'';
+      const type=isVideo?(n.closest('[data-testid="videoPlayer"]')?.querySelector('[aria-label="GIF"],[data-testid="gifLabel"]')?'gif':'video'):'photo';
+      let image='',video='';
+      try{const u=new URL(url);if(u.protocol==='https:'&&u.hostname==='pbs.twimg.com')image=u.href;}catch{}
+      try{const u=new URL(videoUrl);if(u.protocol==='https:'&&u.hostname==='video.twimg.com')video=u.href;}catch{}
+      if(image||video)items.push({type,...(image?{url:image}:{}),...(video?{videoUrl:video}:{}),alt:n.getAttribute('alt')||''});
+    }
+    return items.slice(0,12);
+  }
+  function displayedContext(article,id) {
+    const ctx={}, missing=[];
+    const user=one(article,'[data-testid="User-Name"]');
+    const author={};
+    if(user){
+      const link=[...user.querySelectorAll('a[href]')].find(n=>n.getAttribute('href')?.toLowerCase()==='/'+id.handle.toLowerCase()&&!displayedText(n).startsWith('@'));
+      const displayName=displayedText(link);
+      if(displayName)author.displayName=displayName;
+      if(user.querySelector('[data-testid="icon-verified"],[aria-label="Verified account"],[aria-label="認証済みアカウント"]'))author.verified=true;
+    }
+    const avatar=one(article,'[data-testid="Tweet-User-Avatar"] img,[data-testid="Tweet-User-Avatar"] [role="img"] img');
+    if(avatar)author.avatarUrl=avatar.currentSrc||avatar.src;
+    if(Object.keys(author).length)ctx.author=author;
+    if(!author.displayName)missing.push('投稿者表示名');
+    if(!author.avatarUrl)missing.push('プロフィール画像');
+    const textNode=one(article,'[data-testid="tweetText"]');
+    const links=[],hashtags=[],mentions=[];
+    for(const a of textNode?.querySelectorAll('a[href]')||[]){
+      if(!own(article,a))continue;
+      const label=displayedText(a);
+      if(label.startsWith('#'))hashtags.push(label);
+      else if(label.startsWith('@'))mentions.push(label);
+      else {
+        const target=a.getAttribute('href');
+        try{const u=new URL(target,location.origin);if(u.protocol==='https:')links.push({url:u.href,label});}catch{}
+      }
+    }
+    ctx.links=links.slice(0,30);ctx.hashtags=hashtags.slice(0,30);ctx.mentions=mentions.slice(0,30);
+    ctx.mediaDetails=typedMedia(article,n=>own(article,n));
+    // A quoted card is a distinct visible role=link region; never follow its URL.
+    for(const card of article.querySelectorAll('div[role="link"]')){
+      if(card.closest('article')!==article)continue;
+      const time=card.querySelector('a[href*="/status/"] time');
+      const anchor=time?.closest('a');
+      if(!anchor)continue;
+      let m;try{const u=new URL(anchor.getAttribute('href'),location.origin);if(['x.com','twitter.com','mobile.x.com'].includes(u.hostname))m=/^\/([A-Za-z0-9_]{1,15})\/status\/(\d{1,24})\/?$/.exec(u.pathname);}catch{}
+      if(!m||m[2]===id.postId)continue;
+      ctx.quote={handle:m[1],postId:m[2],postedAt:time.getAttribute('datetime'),text:displayedText(card.querySelector('[data-testid="tweetText"]')),truncated:Boolean(card.querySelector('[data-testid="tweet-text-show-more-link"]')),mediaDetails:typedMedia(card,n=>n.closest('article')===article)};
+      if(!ctx.quote.text&&!ctx.quote.mediaDetails.length)missing.push('引用本文');
+      break;
+    }
+    if(!ctx.quote&&article.querySelector('div[role="link"] [data-testid="tweetText"]'))missing.push('引用投稿ID');
+    const social=one(article,'[data-testid="socialContext"]');
+    if(social)ctx.threadContext=displayedText(social);
+    const reply=one(article,'[data-testid="replyingTo"],[data-testid="replyingToContext"]');
+    if(reply){ctx.replyContext=displayedText(reply);ctx.replyTo=[...reply.querySelectorAll('a[href]')].map(displayedText).filter(v=>v.startsWith('@'));}
+    if(ctx.mediaDetails.some(m=>m.type!=='photo'&&!m.videoUrl))missing.push('動画URL（未表示）');
+    ctx.missing=missing;
+    return ctx;
+  }
+
   function extract(article, origin) {
     const id = identity(article);
     if (!id) throw Error('投稿IDを確認できません');
@@ -88,12 +155,12 @@
       .filter(u=>{try{return new URL(u).hostname==='pbs.twimg.com';}catch{return false;}});
     if (!text && !media.length) throw Error('表示中の本文・画像を確認できません');
     const metrics = {};
-    for (const [field,selector] of Object.entries({likes:'[data-testid="like"],[data-testid="unlike"]',reposts:'[data-testid="retweet"],[data-testid="unretweet"]',replies:'[data-testid="reply"]',bookmarks:'[data-testid="bookmark"],[data-testid="removeBookmark"]',views:'a[href$="/analytics"]'})) {
+    for (const [field,selector] of Object.entries({likes:'[data-testid="like"],[data-testid="unlike"]',reposts:'[data-testid="retweet"],[data-testid="unretweet"]',replies:'[data-testid="reply"]',bookmarks:'[data-testid="bookmark"],[data-testid="removeBookmark"]',views:'a[href$="/analytics"]',quotes:'[data-testid="quoteCount"]'})) {
       const el = one(article, selector);
       const value = (el?.innerText || '').trim();
       if (value) metrics[field] = value;
     }
-    return {...id, source:origin,text,media:[...new Set(media)].slice(0,8),metrics,truncated:Boolean(one(article,'[data-testid="tweet-text-show-more-link"]'))};
+    return {...id, source:origin,text,media:[...new Set(media)].slice(0,8),metrics,context:displayedContext(article,id),truncated:Boolean(one(article,'[data-testid="tweet-text-show-more-link"]'))};
   }
   function send(payload,key) {
     return new Promise((resolve,reject)=>GM_xmlhttpRequest({
