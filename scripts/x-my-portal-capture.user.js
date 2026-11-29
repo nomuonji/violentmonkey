@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         My Portal X Saved Posts
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      1.5.0
+// @version      1.6.0
 // @description  Manually save displayed X likes/bookmarks to your private My Portal inbox.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -18,6 +18,27 @@
 // ==/UserScript==
 (() => {
   'use strict';
+
+  const BATCH_LIMIT=20, BATCH_BYTES=380000;
+  function nextBatch(posts,start){
+    const batch=[],encoder=new TextEncoder();
+    for(let i=start;i<posts.length&&batch.length<BATCH_LIMIT;i++){
+      const candidate=[...batch,posts[i]];
+      if(encoder.encode(JSON.stringify({posts:candidate})).length>BATCH_BYTES)break;
+      batch.push(posts[i]);
+    }
+    return batch;
+  }
+  function validateBatchResponse(data,batch){
+    if(data?.ok!==true||!Array.isArray(data.results)||data.results.length!==batch.length)throw Error('一括API応答を確認できません');
+    for(let i=0;i<batch.length;i++){
+      const r=data.results[i];
+      if(r?.index!==i||!(r.ok===true&&r.postId===batch[i].postId&&typeof r.duplicate==='boolean'||r.ok===false&&r.status===400&&typeof r.error==='string'))throw Error('一括APIの投稿別応答が不正です');
+    }
+    return data.results;
+  }
+  if(typeof module==='object'&&module.exports){module.exports={nextBatch,validateBatchResponse};return;}
+
   const ENDPOINT = 'https://my-portal-agent.netlify.app/api/x-saved-posts/capture';
   const KEY = 'xSavedCaptureKey';
   const KEY_RE = /^xcap\.[a-f0-9]{64}\.[a-f0-9]{64}$/;
@@ -246,6 +267,23 @@
     }));
   }
 
+  function sendBatch(batch,key){
+    return new Promise((resolve,reject)=>GM_xmlhttpRequest({
+      method:'POST',url:ENDPOINT+'-batch',anonymous:true,timeout:60000,redirect:'error',
+      headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},
+      data:JSON.stringify({posts:batch}),
+      onload:r=>{
+        if(r.status===401){reject(Error('送信キーが無効です。再設定してください'));return;}
+        if(r.status===404||r.status===405){reject(Error('一括同期APIが未反映です。My Portalの更新を確認してください'));return;}
+        let data;try{data=JSON.parse(r.responseText);}catch{reject(Error('一括API応答が不正です'));return;}
+        if(r.status<200||r.status>=300){reject(Error(data.error||'HTTP '+r.status));return;}
+        try{resolve(validateBatchResponse(data,batch));}catch(e){reject(e);}
+      },
+      onerror:()=>reject(Error('My Portalとの通信に失敗しました')),
+      ontimeout:()=>reject(Error('通信がタイムアウトしました'))
+    }));
+  }
+
   // Snapshot the articles that X has already rendered, without fetching or navigating.
   function collectDisplayed(origin) {
     const result = new Map();
@@ -297,40 +335,56 @@
     if (!posts.length) {lastResult='保存対象の投稿がありません';schedule();return;}
     if (!KEY_RE.test(String(GM_getValue(KEY,'')||''))&&!setKey()) return;
     const key=String(GM_getValue(KEY,''));
-    const run={path,origin,total:posts.length,processed:0,created:0,updated:0,failed:0,existingStreak:0,firstExisting:null,cancelled:false,error:''};
+    const run={path,origin,total:posts.length,processed:0,created:0,updated:0,failed:0,unknown:0,existingStreak:0,firstExisting:null,cancelled:false,error:''};
     bulk=run; lastResult=''; repaint();
-    // Sequential requests go only to My Portal. No automatic retries or X requests.
+    // Sequential bounded batches go only to My Portal. No automatic retries or X requests.
     try {
-      for (const payload of posts) {
-        if (run.cancelled || location.pathname!==path || source()!==origin || GM_getValue(KEY,'')!==key) break;
-        const id=origin+':'+payload.postId;
-        pending.add(id);repaint();
-        try {
-          const response=await send(payload,key);
-          if(response.duplicate){
-            run.updated++;run.existingStreak++;
-            if(run.firstExisting===null)run.firstExisting=run.processed+1;
-          }else{run.created++;run.existingStreak=0;}
-          recordOutcome(id,response,key,payload);
-          if(collection?.path===path){collection.posts.delete(payload.postId);collection.done.add(payload.postId);}
-        } catch(error) {
-          run.failed++;
-          run.existingStreak=0;
-          if(GM_getValue(KEY,'')===key)saved.set(id,'failed');
-          run.error=error.message;
-          // Stop on transport, authentication, server or unexpected errors; leave unsent posts intact.
-          if (error.status!==400) {run.processed++;break;}
-        } finally {pending.delete(id);repaint();}
-        run.processed++;repaint();
+      for(let offset=0;offset<posts.length;){
+        if(run.cancelled||location.pathname!==path||source()!==origin||GM_getValue(KEY,'')!==key)break;
+        const batch=nextBatch(posts,offset);
+        if(!batch.length){
+          const payload=posts[offset++];
+          run.failed++;run.processed++;run.existingStreak=0;run.error='投稿データが一括APIのサイズ上限を超過';
+          saved.set(origin+':'+payload.postId,'failed');repaint();continue;
+        }
+        for(const payload of batch)pending.add(origin+':'+payload.postId);
+        repaint();
+        try{
+          const results=await sendBatch(batch,key);
+          for(let i=0;i<batch.length;i++){
+            const payload=batch[i],response=results[i],id=origin+':'+payload.postId;
+            if(response.ok){
+              if(response.duplicate){
+                run.updated++;run.existingStreak++;
+                if(run.firstExisting===null)run.firstExisting=run.processed+1;
+              }else{run.created++;run.existingStreak=0;}
+              recordOutcome(id,response,key,payload);
+              if(collection?.path===path&&source()===origin){collection.posts.delete(payload.postId);collection.done.add(payload.postId);}
+            }else{
+              run.failed++;run.existingStreak=0;run.error=response.error;
+              if(GM_getValue(KEY,'')===key)saved.set(id,'failed');
+            }
+            run.processed++;
+          }
+          offset+=batch.length;
+        }catch(error){
+          // A lost reply may follow a committed transaction. Never report these as definitely failed or auto-retry.
+          run.unknown=batch.length;run.error=error.message;run.existingStreak=0;
+          for(const payload of batch)if(GM_getValue(KEY,'')===key)saved.delete(origin+':'+payload.postId);
+          break;
+        }finally{
+          for(const payload of batch)pending.delete(origin+':'+payload.postId);
+          repaint();
+        }
       }
     } finally {
-      const remaining=run.total-run.processed;
+      const remaining=run.total-run.processed-run.unknown;
       if(location.pathname===path&&source()===origin&&GM_getValue(KEY,'')===key){
-        const complete=remaining===0&&!run.failed&&!snapshot.skipped&&!collection?.full;
+        const complete=remaining===0&&!run.unknown&&!run.failed&&!snapshot.skipped&&!collection?.full;
         const status=complete
           ? (run.created===0?'今回の対象は全件登録済みでした。':'今回の対象は全件同期完了。')
           : '未確認・未送信の投稿が残っています。';
-        lastResult=runSummary(run)+'｜未送信 '+remaining+'件｜取得不可 '+snapshot.skipped+'件。'+status
+        lastResult=runSummary(run)+'｜結果未確認 '+run.unknown+'件｜未送信 '+remaining+'件｜取得不可 '+snapshot.skipped+'件。'+status
           +(run.firstExisting!==null?' 最初の既存投稿：'+run.firstExisting+'件目。':'')
           +(run.existingStreak?' 末尾の連続既存：'+run.existingStreak+'件。':'')
           +(collection?.full?' 収集上限に到達。':'')
@@ -341,7 +395,7 @@
   }
 
   function diagnosticText(origin){
-    const lines=['同期 v1.5.0｜補助 '+(companionStatus?.version||'未確認'),'選択中：'+(origin||'判別不能')+'｜経路 '+location.pathname];
+    const lines=['同期 v1.6.0｜補助 '+(companionStatus?.version||'未確認'),'選択中：'+(origin||'判別不能')+'｜経路 '+location.pathname];
     if(companionStatus){
       for(const op of ['Bookmarks','Likes']){
         const c=companionStatus.counts?.[op]||{};
