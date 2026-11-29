@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         My Portal X Saved Posts
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      1.6.2
-// @description  Manually save displayed X likes/bookmarks to your private My Portal inbox.
+// @version      1.7.0
+// @description  Save displayed X likes/bookmarks and opt-in text research candidates to private My Portal datasets.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @match        https://mobile.x.com/*
@@ -52,7 +52,33 @@
     if(/^\/[A-Za-z0-9_]{1,15}\/likes$/.test(path))return 'likes';
     return null;
   }
-  if(typeof module==='object'&&module.exports){module.exports={nextBatch,validateBatchResponse,resolveSource,isHistoryRoute};return;}
+
+  const RESEARCH_PRESETS={
+    discovery:{likes:50,reposts:5,alternative:150},
+    balanced:{likes:100,reposts:10,alternative:300},
+    strict:{likes:500,reposts:30,alternative:1000}
+  };
+  function parseDisplayedCount(value){
+    if(typeof value!=='string')return null;
+    const m=/^(\d+(?:\.\d+)?|\d{1,3}(?:,\d{3})+)\s*(万|億|[KMB])?$/i.exec(value.normalize('NFKC').trim());
+    if(!m)return null;
+    const multiplier={万:10000,億:100000000,K:1000,M:1000000,B:1000000000}[m[2]?.toUpperCase()]||1;
+    const n=Number(m[1].replace(/,/g,''))*multiplier;
+    return Number.isFinite(n)&&n>=0?n:null;
+  }
+  function researchCandidate(post,preset,now=Date.now()){
+    const rule=RESEARCH_PRESETS[preset];
+    if(!rule||typeof post?.text!=='string'||post.truncated||post.media?.length||post.context?.mediaDetails?.length||post.context?.quote||post.context?.links?.length)return null;
+    const text=post.text.trim(),len=Array.from(text).length;
+    if(len<12||len>500||!/\p{L}/u.test(text)||/https?:\/\/|www\./i.test(text)||/^@/.test(text))return null;
+    const ageHours=(now-Date.parse(post.postedAt))/3600000;
+    if(!Number.isFinite(ageHours)||ageHours< -0.1||ageHours>14*24)return null;
+    const likes=parseDisplayedCount(post.metrics?.likes),reposts=parseDisplayedCount(post.metrics?.reposts),views=parseDisplayedCount(post.metrics?.views);
+    if(likes===null||likes<rule.likes||!(likes>=rule.alternative||reposts!==null&&reposts>=rule.reposts))return null;
+    if(views!==null&&views>=1000&&likes/views<0.003)return null;
+    return {version:1,preset,ageHours:Math.max(0,ageHours)};
+  }
+  if(typeof module==='object'&&module.exports){module.exports={nextBatch,validateBatchResponse,resolveSource,isHistoryRoute,parseDisplayedCount,researchCandidate};return;}
 
   const ENDPOINT = 'https://my-portal-agent.netlify.app/api/x-saved-posts/capture';
   const KEY = 'xSavedCaptureKey';
@@ -235,6 +261,7 @@
     return {text:item.text,metrics,media:mediaDetails.map(m=>m.url).filter(Boolean).slice(0,8),context:ctx,provenance,truncated:!item.textSourceField?.startsWith('note_tweet')};
   }
   function matchingResponse(id,origin){
+    if(origin!=='likes'&&origin!=='bookmarks')return null;
     const item=responseCache.get((origin==='likes'?'Likes':'Bookmarks')+':'+id.postId);
     if(!item||item.author?.handle?.toLowerCase()!==id.handle.toLowerCase())return null;
     return item;
@@ -409,7 +436,7 @@
   }
 
   function diagnosticText(origin){
-    const lines=['同期 v1.6.2｜補助 '+(companionStatus?.version||'未確認'),'選択中：'+(origin||'判別不能')+'｜経路 '+location.pathname];
+    const lines=['同期 v1.7.0｜補助 '+(companionStatus?.version||'未確認'),'選択中：'+(origin||'判別不能')+'｜経路 '+location.pathname];
     if(companionStatus){
       for(const op of ['Bookmarks','Likes']){
         const c=companionStatus.counts?.[op]||{};
@@ -492,7 +519,122 @@
     button.style.color=status==='existing'?'#0a9b70':status==='new'?'#1d9bf0':status==='failed'?'#e5484d':'inherit';
     button.style.fontWeight=status?'700':'400';
   }
+
+  // Opt-in home feed research. Inspect only visible, already rendered posts; no X requests or interactions.
+  const RESEARCH_PANEL='mp-x-text-research';
+  const RESEARCH_ENABLED='xTextResearchEnabled';
+  const RESEARCH_PRESET='xTextResearchPreset';
+  const RESEARCH_DAILY=50;
+  const RESEARCH_HISTORY=5000;
+  const researchQueue=new Map();
+  const researchAttempted=new Set();
+  let researchTimer=null,researchBusy=false,researchMessage='',researchOwner='',researchLastScan=0;
+  const homeRoute=()=>location.pathname.replace(/\/$/,'')==='/home';
+  const researchActive=()=>homeRoute()&&document.visibilityState==='visible'&&GM_getValue(RESEARCH_ENABLED,false)===true;
+  const researchKey=()=>String(GM_getValue(KEY,'')||'');
+  const ownerOf=key=>KEY_RE.test(key)?key.split('.')[1]:'';
+  const dayKey=()=>new Date().toISOString().slice(0,10);
+  function researchState(owner){
+    const raw=GM_getValue('xTextResearchHistory:'+owner,{});
+    return {day:dayKey(),attempts:raw?.day===dayKey()&&Number.isInteger(raw.attempts)?Math.max(0,raw.attempts):0,ids:Array.isArray(raw?.ids)?raw.ids.filter(id=>typeof id==='string'&&/^\d{1,24}$/.test(id)).slice(-RESEARCH_HISTORY):[]};
+  }
+  function clearResearchQueue(){researchQueue.clear();if(researchTimer!==null){clearTimeout(researchTimer);researchTimer=null;}}
+  function pauseResearch(message){GM_setValue(RESEARCH_ENABLED,false);clearResearchQueue();researchMessage=message;schedule();}
+  function researchPreset(){const p=GM_getValue(RESEARCH_PRESET,'balanced');return Object.hasOwn(RESEARCH_PRESETS,p)?p:'balanced';}
+  function viewportVisible(article){
+    const r=article.getBoundingClientRect(),height=Math.min(r.bottom,innerHeight)-Math.max(r.top,0),width=Math.min(r.right,innerWidth)-Math.max(r.left,0);
+    return width>0&&height>=Math.min(100,r.height*0.5)&&r.height>0;
+  }
+  function mediaOrContext(article){
+    // Reject known media/cards, ads, quotes, polls, protected indicators and replies. Unknown DOM shapes remain a limitation.
+    if(article.querySelector('video,[data-testid="tweetPhoto"],[data-testid="videoPlayer"],[data-testid="card.wrapper"],[data-testid="card.layoutLarge.media"],[data-testid="poll"],[data-testid="poll2Choice"],[data-testid="poll3Choice"],[data-testid="poll4Choice"],[data-testid="tweet-text-show-more-link"],[data-testid="promotedIndicator"],[data-testid="placementTracking"],[data-testid="icon-lock"],[aria-label="Protected account"],[aria-label="非公開アカウント"],[data-testid="replyingTo"],[data-testid="replyingToContext"],div[role="link"]'))return true;
+    return [...article.querySelectorAll('span')].some(n=>n.childElementCount===0&&/^(Ad|Promoted|広告|プロモーション)$/.test(n.textContent.trim()));
+  }
+  function ensureResearchPanel(){
+    if(!homeRoute()){document.getElementById(RESEARCH_PANEL)?.remove();return;}
+    let panel=document.getElementById(RESEARCH_PANEL);
+    if(!panel){
+      panel=document.createElement('section');panel.id=RESEARCH_PANEL;
+      panel.style.cssText='position:fixed;right:18px;bottom:90px;z-index:9999;max-width:min(320px,85vw);padding:10px;border-radius:12px;background:#15202b;color:white;font:13px/1.5 system-ui;box-shadow:0 4px 20px #0005';
+      const title=document.createElement('strong');title.textContent='バズ文章研究';
+      const toggle=document.createElement('button');toggle.type='button';toggle.dataset.action='toggle';toggle.style.cssText='margin:4px;background:#fff;color:#15202b;border:0;border-radius:16px;padding:5px 10px;cursor:pointer;';
+      toggle.addEventListener('click',e=>{
+        if(!e.isTrusted)return;
+        if(GM_getValue(RESEARCH_ENABLED,false)){pauseResearch('停止しました（未送信候補を破棄）');return;}
+        if(!KEY_RE.test(researchKey())){researchMessage='先にViolentmonkeyメニューでMy Portal送信キーを設定してください';schedule();return;}
+        GM_setValue(RESEARCH_ENABLED,true);researchMessage='閲覧中の文章候補をMy Portalへ自動保存';researchLastScan=0;schedule();
+      });
+      const preset=document.createElement('select');preset.dataset.action='preset';preset.setAttribute('aria-label','文章研究の選別基準');preset.style.cssText='max-width:100%;background:#fff;color:#15202b;margin:4px';
+      for(const [value,label] of [['balanced','標準：100いいね＋反応'],['strict','厳選：500いいね＋反応'],['discovery','発掘：50いいね＋反応']]){const o=document.createElement('option');o.value=value;o.textContent=label;preset.append(o);}
+      preset.addEventListener('change',e=>{if(!e.isTrusted)return;GM_setValue(RESEARCH_PRESET,preset.value);clearResearchQueue();researchLastScan=0;schedule();});
+      const detail=document.createElement('div');detail.dataset.role='research-status';detail.style.cssText='overflow-wrap:anywhere';
+      panel.append(title,toggle,preset,detail);document.body.append(panel);
+    }
+    const enabled=GM_getValue(RESEARCH_ENABLED,false)===true;
+    updateText(panel.querySelector('[data-action="toggle"]'),enabled?'自動保存 ON・停止':'自動保存 OFF・開始');
+    const preset=panel.querySelector('[data-action="preset"]');if(preset.value!==researchPreset())preset.value=researchPreset();
+    const owner=ownerOf(researchKey()),state=owner?researchState(owner):{attempts:0};
+    updateText(panel.querySelector('[data-role="research-status"]'),'v1.7.0｜今日の送信試行 '+state.attempts+'/'+RESEARCH_DAILY+'件｜候補 '+researchQueue.size+'件'+(researchBusy?'｜送信中':'')+'。'+researchMessage);
+  }
+  function scheduleResearchSend(){
+    if(researchTimer!==null||researchBusy||!researchQueue.size)return;
+    // Batch UI work and Portal requests; no request to X is created.
+    researchTimer=setTimeout(()=>{researchTimer=null;void flushResearch();},10000);
+  }
+  async function flushResearch(){
+    if(!researchActive()||researchBusy){clearResearchQueue();schedule();return;}
+    const key=researchKey(),owner=ownerOf(key);
+    if(!owner||owner!==researchOwner){clearResearchQueue();schedule();return;}
+    const state=researchState(owner),known=new Set(state.ids);
+    for(const id of researchQueue.keys())if(known.has(id))researchQueue.delete(id);
+    const available=Math.max(0,RESEARCH_DAILY-state.attempts);
+    if(!available){clearResearchQueue();researchMessage='本日の送信上限に達しました';schedule();return;}
+    const batch=nextBatch([...researchQueue.values()].slice(0,Math.min(10,available)),0);
+    if(!batch.length){clearResearchQueue();schedule();return;}
+    // Reserve the daily budget before send. A lost reply is not automatically retried.
+    state.attempts+=batch.length;GM_setValue('xTextResearchHistory:'+owner,state);
+    for(const p of batch){researchQueue.delete(p.postId);researchAttempted.add(p.postId);}
+    researchBusy=true;schedule();
+    try{
+      const results=await sendBatch(batch,key);
+      const latest=researchState(owner),ids=new Set(latest.ids);
+      let created=0,existing=0,failed=0;
+      for(let i=0;i<results.length;i++){
+        const r=results[i];if(r.ok){ids.add(batch[i].postId);if(r.duplicate)existing++;else created++;}else failed++;
+      }
+      latest.ids=[...ids].slice(-RESEARCH_HISTORY);GM_setValue('xTextResearchHistory:'+owner,latest);
+      researchMessage='新規 '+created+'｜既存 '+existing+'｜拒否 '+failed;
+      if(failed)pauseResearch(researchMessage+'。APIの対応状況を確認してください');
+    }catch(e){pauseResearch('送信結果未確認。自動保存を停止：'+e.message);}
+    finally{researchBusy=false;schedule();if(researchActive())scheduleResearchSend();}
+  }
+  function scanResearch(){
+    ensureResearchPanel();
+    if(!researchActive()){clearResearchQueue();return;}
+    const owner=ownerOf(researchKey());
+    if(!owner){pauseResearch('送信キー未設定');return;}
+    if(researchOwner!==owner){researchOwner=owner;clearResearchQueue();researchAttempted.clear();}
+    const now=Date.now();if(now-researchLastScan<350)return;researchLastScan=now;
+    const state=researchState(owner);
+    if(state.attempts>=RESEARCH_DAILY){clearResearchQueue();researchMessage='本日の送信上限に達しました';ensureResearchPanel();return;}
+    const known=new Set(state.ids);
+    const preset=researchPreset();
+    for(const article of document.querySelectorAll('article[data-testid="tweet"]')){
+      if(researchQueue.size>=Math.min(50,RESEARCH_DAILY-state.attempts))break;
+      if(!viewportVisible(article)||mediaOrContext(article))continue;
+      const id=identity(article);
+      if(!id||known.has(id.postId)||researchAttempted.has(id.postId)||researchQueue.has(id.postId))continue;
+      try{
+        const post=extract(article,'timeline');
+        const rule=researchCandidate(post,preset,now);
+        if(rule)researchQueue.set(post.postId,{...post,research:rule,provenance:{textSourceField:'dom',observedAt:new Date(now).toISOString()}});
+      }catch{}
+    }
+    ensureResearchPanel();scheduleResearchSend();
+  }
+
   function scan() {
+    scanResearch();
     const origin=source();
     const scope=location.pathname+':'+(origin||'');
     if(panelPath!==scope){
@@ -539,7 +681,8 @@
   function schedule(){if(queued)return;queued=true;requestAnimationFrame(()=>{queued=false;scan();});}
   new MutationObserver(schedule).observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['aria-selected','aria-current']});
   window.addEventListener('popstate',schedule);
-  window.addEventListener('scroll',()=>{if(collection&&!bulk)schedule();},{passive:true,capture:true});
+  window.addEventListener('scroll',()=>{if(collection&&!bulk||homeRoute()&&GM_getValue(RESEARCH_ENABLED,false))schedule();},{passive:true,capture:true});
+  document.addEventListener('visibilitychange',()=>{if(document.visibilityState!=='visible')clearResearchQueue();else researchLastScan=0;schedule();});
   document.dispatchEvent(new CustomEvent('mp-x-normal-response-replay-v1'));
   schedule();
 })();
