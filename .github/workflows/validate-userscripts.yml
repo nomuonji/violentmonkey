@@ -33,3 +33,6 @@ jobs:
 
       - name: Test saved-post response parser
         run: node --test tests/x-my-portal-response.test.js
+
+      - name: Test saved-post batching
+        run: node --test tests/x-my-portal-batch.test.js
