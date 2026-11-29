@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         My Portal X Saved Posts
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      1.4.0
+// @version      1.5.0
 // @description  Manually save displayed X likes/bookmarks to your private My Portal inbox.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -31,6 +31,11 @@
   let collection = null;
   const COLLECTION_LIMIT = 200;
   const responseCache=new Map();
+  const receipts=new Map();
+  let companionStatus=null;
+  document.addEventListener('mp-x-normal-response-status-v1',event=>{
+    try{if(typeof event.detail!=='string'||event.detail.length>4096)return;const v=JSON.parse(event.detail);if(v?.version==='1.1.0'&&v.counts){companionStatus=v;schedule();}}catch{}
+  });
   const RESPONSE_EVENT='mp-x-normal-response-v1';
   document.addEventListener(RESPONSE_EVENT,event=>{
     try{
@@ -70,13 +75,13 @@
     const key = value.trim();
     if (!KEY_RE.test(key)) { alert('送信キーの形式が正しくありません'); return false; }
     GM_setValue(KEY, key);
-    saved.clear();
+    saved.clear();receipts.clear();
     lastResult='';
     repaint();
     return true;
   }
   GM_registerMenuCommand('My Portal X保存：送信キー設定', setKey);
-  GM_registerMenuCommand('My Portal X保存：送信キー削除', () => { GM_setValue(KEY, ''); saved.clear(); lastResult=''; repaint(); });
+  GM_registerMenuCommand('My Portal X保存：送信キー削除', () => { GM_setValue(KEY, ''); saved.clear(); receipts.clear(); lastResult=''; repaint(); });
   GM_registerMenuCommand('My Portal X保存：受信箱を開く', () => window.open('https://my-portal-agent.netlify.app/social-archive', '_blank', 'noopener,noreferrer'));
   // Only the outer post. Never expand a quoted card or click "Show more".
   const own = (article, node) => node.closest('article') === article && !node.closest('div[role="link"]');
@@ -271,9 +276,11 @@
     for (const button of document.querySelectorAll('.'+BUTTON_CLASS)) paint(button,button.dataset.capture);
     schedule();
   }
-  function recordOutcome(id,response,key) {
+  function recordOutcome(id,response,key,payload) {
     if (GM_getValue(KEY,'')!==key) return;
     saved.set(id,response.duplicate?'existing':'new');
+    receipts.set(id,{sentField:payload.provenance?.textSourceField||'dom',sentLength:payload.text.length,verification:response.verification?.version===1?response.verification:null});
+    while(receipts.size>400)receipts.delete(receipts.keys().next().value);
   }
   function runSummary(run) {
     return '新規保存 '+run.created+'件｜既存登録済み '+run.updated+'件｜失敗 '+run.failed+'件';
@@ -304,7 +311,7 @@
             run.updated++;run.existingStreak++;
             if(run.firstExisting===null)run.firstExisting=run.processed+1;
           }else{run.created++;run.existingStreak=0;}
-          recordOutcome(id,response,key);
+          recordOutcome(id,response,key,payload);
           if(collection?.path===path){collection.posts.delete(payload.postId);collection.done.add(payload.postId);}
         } catch(error) {
           run.failed++;
@@ -332,6 +339,37 @@
       bulk=null;repaint();
     }
   }
+
+  function diagnosticText(origin){
+    const lines=['同期 v1.5.0｜補助 '+(companionStatus?.version||'未確認'),'選択中：'+(origin||'判別不能')+'｜経路 '+location.pathname];
+    if(companionStatus){
+      for(const op of ['Bookmarks','Likes']){
+        const c=companionStatus.counts?.[op]||{};
+        lines.push(op+' 応答 '+(c.responses||0)+'／解析投稿 '+(c.parsed||0)+'／空 '+(c.empty||0)+'／エラー '+(c.errors||0));
+      }
+    }else lines.push('補助スクリプト未確認。導入後、通常のページ再読み込みで確認。');
+    if(!origin){
+      lines.push('タブ：'+[...document.querySelectorAll('[role="tab"]')].slice(0,12).map(t=>((t.innerText||t.getAttribute('aria-label')||'').trim().slice(0,80))+' [selected='+t.getAttribute('aria-selected')+']').join(' / '));
+      return lines.join('\n');
+    }
+    let matched=0,note=0,dom=0;
+    const entries=[];
+    for(const article of document.querySelectorAll('article[data-testid="tweet"]')){
+      const id=identity(article);if(!id)continue;
+      const item=matchingResponse(id,origin);
+      const shown=displayedText(one(article,'[data-testid="tweetText"]')).length;
+      if(item){matched++;if(item.textSourceField.startsWith('note_tweet'))note++;}else dom++;
+      const receipt=receipts.get(origin+':'+id.postId);
+      const v=receipt?.verification;
+      entries.push(id.postId+'｜DOM '+shown+'｜'+(item?item.textSourceField+' '+item.text.length+(item.quote?'｜引用 '+item.quote.postId+' '+(item.quote.text?.length||0):''):'応答未捕捉')
+        +(receipt?'｜送信 '+receipt.sentLength+' '+receipt.sentField+'｜'+(v?'保存 '+v.storedLengthUtf16+' '+v.completeness+'｜本文一致 '+(v.submittedTextMatches?'YES':'NO（既存本文保持等）')+'｜指標 '+(v.metricFields||[]).join(',')+'｜投稿者ID '+(v.hasAuthorId?'あり':'なし')+'｜媒体 '+v.mediaCount:'保存応答あり・検証情報なし（旧API等）'):'｜未同期'));
+    }
+    lines.push('表示投稿：応答一致 '+matched+'／NoteTweet '+note+'／DOMのみ '+dom);
+    lines.push(...entries.slice(0,50));
+    if(entries.length>50)lines.push('表示上限50件');
+    return lines.join('\n');
+  }
+
   function ensurePanel(origin, count) {
     let panel=document.getElementById(PANEL_ID);
     if(!panel){
@@ -353,7 +391,11 @@
       });
       button('cancel',event=>{event.preventDefault();event.stopPropagation();if(event.isTrusted&&bulk){bulk.cancelled=true;schedule();}});
       const detail=document.createElement('div');detail.dataset.role='status';detail.setAttribute('aria-live','polite');detail.style.cssText='margin-top:6px;overflow-wrap:anywhere;';
-      panel.append(row,detail);document.body.appendChild(panel);
+      const diagnostic=document.createElement('details');diagnostic.id='mp-x-sync-diagnostics';
+      const summary=document.createElement('summary');summary.textContent='同期診断（エージェント検証）';summary.style.cursor='pointer';
+      const pre=document.createElement('pre');pre.dataset.role='diagnostics';pre.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere;max-height:35vh;overflow:auto;font:11px/1.5 monospace;';
+      diagnostic.append(summary,pre);diagnostic.addEventListener('toggle',schedule);
+      panel.append(row,detail,diagnostic);document.body.appendChild(panel);
     }
     const sync=panel.querySelector('[data-action="sync"]');
     const collect=panel.querySelector('[data-action="collect"]');
@@ -361,11 +403,13 @@
     const detail=panel.querySelector('[data-role="status"]');
     const total=collection?collection.posts.size:count;
     updateText(sync,bulk?'同期中 '+bulk.processed+'/'+bulk.total:'一括同期（'+total+'件）');
-    sync.disabled=Boolean(bulk)||pending.size>0||!total;
-    collect.disabled=Boolean(bulk);
+    sync.disabled=!origin||Boolean(bulk)||pending.size>0||!total;
+    collect.disabled=!origin||Boolean(bulk);
     updateText(collect,collection?'手動収集を終了':'手動スクロール収集');
     cancel.hidden=!bulk;cancel.disabled=Boolean(bulk?.cancelled);
     updateText(cancel,bulk?.cancelled?'停止中…':'停止');
+    const diagnostic=panel.querySelector('#mp-x-sync-diagnostics');
+    if(diagnostic?.open)updateText(diagnostic.querySelector('pre'),diagnosticText(origin));
     const observed=[...responseCache.values()].filter(p=>p.operation===(origin==='likes'?'Likes':'Bookmarks')).length;
     updateText(detail,bulk?runSummary(bulk)+(bulk.existingStreak?'｜連続既存 '+bulk.existingStreak+'件':''):(collection?'手動収集 '+total+'/'+COLLECTION_LIMIT+'件'+(collection.full?'（上限到達）':'')+'。'+(lastResult?' '+lastResult:''):(lastResult||'通常応答 '+observed+'件観測｜未観測はDOM取得（追加X通信なし）')));
   }
@@ -387,7 +431,7 @@
       if(bulk)bulk.cancelled=true;
       collection=null;lastResult='';panelPath=scope;
     }
-    if(!origin){document.getElementById(PANEL_ID)?.remove();document.querySelectorAll('.'+BUTTON_CLASS).forEach(n=>n.remove());return;}
+    if(!origin){if(location.pathname.replace(/\/$/,'')==='/i/history')ensurePanel(null,0);else document.getElementById(PANEL_ID)?.remove();document.querySelectorAll('.'+BUTTON_CLASS).forEach(n=>n.remove());return;}
     // Collect only after the user explicitly enables temporary manual-scroll collection.
     // No scrolling, clicking, or network activity is generated here.
     const candidates=new Set([...document.querySelectorAll('article[data-testid="tweet"]')].map(identity).filter(Boolean).map(p=>p.postId));
@@ -416,7 +460,7 @@
         try{payload=extract(article,current);}catch(e){alert(e.message);return;}
         pending.add(composite);paint(button,composite);schedule();
         const key=String(GM_getValue(KEY,''));
-        try{recordOutcome(composite,await send(payload,key),key);}
+        try{recordOutcome(composite,await send(payload,key),key,payload);}
         catch(e){if(GM_getValue(KEY,'')===key)saved.set(composite,'failed');alert('My Portal：'+e.message);}
         finally{pending.delete(composite);paint(button,composite);const live=article.querySelector('.'+BUTTON_CLASS);if(live?.dataset.capture===composite)paint(live,composite);schedule();}
       });

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         My Portal X Response Companion
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      1.0.0
+// @version      1.1.0
 // @description  Observe normal X saved-post responses locally; no requests or credentials.
 // @match        https://x.com/*
 // @run-at       document-start
@@ -150,6 +150,8 @@
   const EVENT='mp-x-normal-response-v1', REQUEST='mp-x-normal-response-replay-v1';
   const MAX_CACHE=400;
   const cache=new Map();
+  const counts={Bookmarks:{responses:0,parsed:0,empty:0,errors:0},Likes:{responses:0,parsed:0,empty:0,errors:0}};
+  function status(){document.dispatchEvent(new CustomEvent('mp-x-normal-response-status-v1',{detail:JSON.stringify({version:'1.1.0',counts})}));}
   function extract(data,operation) {
     const d=data?.data;
     const instructions=operation==='Bookmarks'?d?.bookmark_timeline_v2?.timeline?.instructions:
@@ -172,14 +174,16 @@
   }
   function emit(items){if(items.length)document.dispatchEvent(new CustomEvent(EVENT,{detail:JSON.stringify(items)}));}
   function accept(data,op){
+    counts[op].responses++;
     try{
       const items=extract(data,op).map(item=>({...item,operation:op,observedAt:new Date().toISOString()}));
       for(const item of items){const key=op+':'+item.postId;cache.delete(key);cache.set(key,item);}
       while(cache.size>MAX_CACHE)cache.delete(cache.keys().next().value);
+      counts[op].parsed+=items.length;if(!items.length)counts[op].empty++;
       emit(items);
-    }catch{}
+    }catch{counts[op].errors++;}finally{status();}
   }
-  document.addEventListener(REQUEST,()=>emit([...cache.values()]));
+  document.addEventListener(REQUEST,()=>{status();const items=[...cache.values()];for(let i=0;i<items.length;i+=20)emit(items.slice(i,i+20));});
   if(typeof window.fetch==='function'){
     const original=window.fetch;
     window.fetch=function(...args){
