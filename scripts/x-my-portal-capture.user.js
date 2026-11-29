@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         My Portal X Saved Posts
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      1.7.0
+// @version      1.7.1
 // @description  Save displayed X likes/bookmarks and opt-in text research candidates to private My Portal datasets.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -436,7 +436,7 @@
   }
 
   function diagnosticText(origin){
-    const lines=['同期 v1.7.0｜補助 '+(companionStatus?.version||'未確認'),'選択中：'+(origin||'判別不能')+'｜経路 '+location.pathname];
+    const lines=['同期 v1.7.1｜補助 '+(companionStatus?.version||'未確認'),'選択中：'+(origin||'判別不能')+'｜経路 '+location.pathname];
     if(companionStatus){
       for(const op of ['Bookmarks','Likes']){
         const c=companionStatus.counts?.[op]||{};
@@ -465,15 +465,65 @@
     return lines.join('\n');
   }
 
+
+  // One visual shell for both mutually exclusive panels. Never dock over the bottom-right Grok/chat controls.
+  function mountCompactPanel(panel,label){
+    const styleId='mp-x-compact-panel-style';
+    if(!document.getElementById(styleId)){
+      const style=document.createElement('style');style.id=styleId;
+      style.textContent=`
+        .mp-x-compact-panel{position:fixed;top:14px;right:14px;bottom:auto;z-index:9999;box-sizing:border-box;width:228px;max-width:calc(100vw - 24px);padding:9px 10px;border:1px solid #7383aa55;border-radius:15px;background:linear-gradient(145deg,#20243af5,#151c2bf5);color:#eef0ff;box-shadow:0 4px 18px #0005;font:11px/1.45 system-ui,sans-serif;color-scheme:dark}
+        .mp-x-compact-panel *{box-sizing:border-box}
+        .mp-x-compact-panel [hidden]{display:none!important}
+        .mp-x-compact-panel .mp-head{display:flex;align-items:center;gap:6px;min-height:20px}
+        .mp-x-compact-panel .mp-star{color:#f8d18d;font-size:15px;line-height:1}
+        .mp-x-compact-panel .mp-title{flex:1;min-width:0;font-size:12px;font-weight:750;letter-spacing:.02em}
+        .mp-x-compact-panel .mp-body{display:grid;gap:6px;margin-top:6px}
+        .mp-x-compact-panel .mp-row{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+        .mp-x-compact-panel button,.mp-x-compact-panel select{font:600 11px/1.35 system-ui,sans-serif;color:#eef0ff;background:#30374b;border:1px solid #7b89ab38;border-radius:999px;padding:4px 8px;cursor:pointer;min-height:25px}
+        .mp-x-compact-panel button:hover,.mp-x-compact-panel select:hover{border-color:#a6b4e3}
+        .mp-x-compact-panel button:focus-visible,.mp-x-compact-panel select:focus-visible,.mp-x-compact-panel summary:focus-visible{outline:2px solid #d3b8ff;outline-offset:2px}
+        .mp-x-compact-panel button:disabled{opacity:.45;cursor:default}
+        .mp-x-compact-panel [data-action="sync"],.mp-x-compact-panel [data-action="toggle"][aria-pressed="true"],.mp-x-compact-panel [data-action="collect"][aria-pressed="true"]{background:#c4b5fd;color:#241c3f;border-color:transparent}
+        .mp-x-compact-panel [data-action="toggle"]{min-width:45px}
+        .mp-x-compact-panel [data-action="collapse"]{min-height:20px;padding:0 6px;font-size:14px;background:transparent;border-color:transparent}
+        .mp-x-compact-panel select{flex:1;min-width:0;max-width:100%;padding:4px 6px}
+        .mp-x-compact-panel .mp-status{color:#c8d0e5;font-size:10px;line-height:1.45;overflow-wrap:anywhere}
+        .mp-x-compact-panel details{color:#c8d0e5;border-top:1px solid #8794b32b;padding-top:5px}
+        .mp-x-compact-panel summary{cursor:pointer;font-size:10px}
+        .mp-x-compact-panel pre{margin:5px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:min(36vh,280px);overflow:auto;font:10px/1.5 monospace}
+        .mp-x-compact-panel.mp-collapsed{width:auto;padding:6px 9px}
+        @media(max-width:1399px){.mp-x-compact-panel{top:64px;right:12px}}
+        @media(max-width:600px){.mp-x-compact-panel{top:104px;right:8px;max-width:calc(100vw - 16px)}}
+      `;
+      document.head.append(style);
+    }
+    panel.classList.add('mp-x-compact-panel');
+    panel.setAttribute('aria-label',label);
+    const head=document.createElement('div');head.className='mp-head';
+    const star=document.createElement('span');star.className='mp-star';star.textContent='✦';star.setAttribute('aria-hidden','true');
+    const title=document.createElement('strong');title.className='mp-title';title.textContent=label;
+    const toggle=document.createElement('button');toggle.type='button';toggle.dataset.action='collapse';
+    const body=document.createElement('div');body.className='mp-body';
+    function setCollapsed(collapsed){
+      body.hidden=collapsed;panel.classList.toggle('mp-collapsed',collapsed);
+      toggle.setAttribute('aria-expanded',String(!collapsed));
+      toggle.setAttribute('aria-label',collapsed?'パネルを開く':'パネルを折りたたむ');
+      toggle.textContent=collapsed?'+':'−';
+    }
+    setCollapsed(window.matchMedia('(max-width: 1399px)').matches);
+    toggle.addEventListener('click',event=>{if(event.isTrusted)setCollapsed(!body.hidden);});
+    head.append(star,title,toggle);panel.append(head,body);return body;
+  }
+
   function ensurePanel(origin, count) {
     let panel=document.getElementById(PANEL_ID);
     if(!panel){
       panel=document.createElement('section');panel.id=PANEL_ID;
-      panel.style.cssText='position:fixed;right:18px;bottom:90px;z-index:9999;max-width:min(360px,90vw);padding:10px;border-radius:14px;background:#15202b;color:#fff;box-shadow:0 4px 20px #0005;font:13px/1.5 system-ui,sans-serif;';
-      const row=document.createElement('div');row.style.cssText='display:flex;flex-wrap:wrap;gap:6px;align-items:center;';
+      const body=mountCompactPanel(panel,'履歴同期');
+      const row=document.createElement('div');row.className='mp-row';
       const button=(name,fn)=>{
         const b=document.createElement('button');b.type='button';b.dataset.action=name;
-        b.style.cssText='background:#f5f8fa;color:#15202b;border:0;border-radius:18px;padding:6px 10px;font:600 13px system-ui;cursor:pointer;';
         b.addEventListener('click',fn);row.appendChild(b);return b;
       };
       button('sync',bulkSync);
@@ -485,13 +535,14 @@
         schedule();
       });
       button('cancel',event=>{event.preventDefault();event.stopPropagation();if(event.isTrusted&&bulk){bulk.cancelled=true;schedule();}});
-      const detail=document.createElement('div');detail.dataset.role='status';detail.setAttribute('aria-live','polite');detail.style.cssText='margin-top:6px;overflow-wrap:anywhere;';
+      const detail=document.createElement('div');detail.dataset.role='status';detail.setAttribute('aria-live','polite');detail.className='mp-status';
       const diagnostic=document.createElement('details');diagnostic.id='mp-x-sync-diagnostics';
-      const summary=document.createElement('summary');summary.textContent='同期診断（エージェント検証）';summary.style.cursor='pointer';
-      const pre=document.createElement('pre');pre.dataset.role='diagnostics';pre.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere;max-height:35vh;overflow:auto;font:11px/1.5 monospace;';
+      const summary=document.createElement('summary');summary.textContent='同期診断（エージェント検証）';
+      const pre=document.createElement('pre');pre.dataset.role='diagnostics';
       diagnostic.append(summary,pre);diagnostic.addEventListener('toggle',schedule);
-      panel.append(row,detail,diagnostic);document.body.appendChild(panel);
+      body.append(row,detail,diagnostic);document.body.appendChild(panel);
     }
+    updateText(panel.querySelector('.mp-title'),origin==='likes'?'いいね同期':origin==='bookmarks'?'ブックマーク同期':'履歴同期');
     const sync=panel.querySelector('[data-action="sync"]');
     const collect=panel.querySelector('[data-action="collect"]');
     const cancel=panel.querySelector('[data-action="cancel"]');
@@ -500,7 +551,9 @@
     updateText(sync,bulk?'同期中 '+bulk.processed+'/'+bulk.total:'一括同期（'+total+'件）');
     sync.disabled=!origin||Boolean(bulk)||pending.size>0||!total;
     collect.disabled=!origin||Boolean(bulk);
-    updateText(collect,collection?'手動収集を終了':'手動スクロール収集');
+    collect.setAttribute('aria-pressed',String(Boolean(collection)));
+    updateText(collect,collection?'収集終了':'手動収集');
+    collect.title=collection?'手動収集を終了':'手動スクロール収集';
     cancel.hidden=!bulk;cancel.disabled=Boolean(bulk?.cancelled);
     updateText(cancel,bulk?.cancelled?'停止中…':'停止');
     const diagnostic=panel.querySelector('#mp-x-sync-diagnostics');
@@ -555,26 +608,30 @@
     let panel=document.getElementById(RESEARCH_PANEL);
     if(!panel){
       panel=document.createElement('section');panel.id=RESEARCH_PANEL;
-      panel.style.cssText='position:fixed;right:18px;bottom:90px;z-index:9999;max-width:min(320px,85vw);padding:10px;border-radius:12px;background:#15202b;color:white;font:13px/1.5 system-ui;box-shadow:0 4px 20px #0005';
-      const title=document.createElement('strong');title.textContent='バズ文章研究';
-      const toggle=document.createElement('button');toggle.type='button';toggle.dataset.action='toggle';toggle.style.cssText='margin:4px;background:#fff;color:#15202b;border:0;border-radius:16px;padding:5px 10px;cursor:pointer;';
+      const body=mountCompactPanel(panel,'バズ文章研究');
+      const row=document.createElement('div');row.className='mp-row';
+      const toggle=document.createElement('button');toggle.type='button';toggle.dataset.action='toggle';
       toggle.addEventListener('click',e=>{
         if(!e.isTrusted)return;
         if(GM_getValue(RESEARCH_ENABLED,false)){pauseResearch('停止しました（未送信候補を破棄）');return;}
         if(!KEY_RE.test(researchKey())){researchMessage='先にViolentmonkeyメニューでMy Portal送信キーを設定してください';schedule();return;}
         GM_setValue(RESEARCH_ENABLED,true);researchMessage='閲覧中の文章候補をMy Portalへ自動保存';researchLastScan=0;schedule();
       });
-      const preset=document.createElement('select');preset.dataset.action='preset';preset.setAttribute('aria-label','文章研究の選別基準');preset.style.cssText='max-width:100%;background:#fff;color:#15202b;margin:4px';
+      const preset=document.createElement('select');preset.dataset.action='preset';preset.setAttribute('aria-label','文章研究の選別基準');
       for(const [value,label] of [['balanced','標準：100いいね＋反応'],['strict','厳選：500いいね＋反応'],['discovery','発掘：50いいね＋反応']]){const o=document.createElement('option');o.value=value;o.textContent=label;preset.append(o);}
       preset.addEventListener('change',e=>{if(!e.isTrusted)return;GM_setValue(RESEARCH_PRESET,preset.value);clearResearchQueue();researchLastScan=0;schedule();});
-      const detail=document.createElement('div');detail.dataset.role='research-status';detail.style.cssText='overflow-wrap:anywhere';
-      panel.append(title,toggle,preset,detail);document.body.append(panel);
+      const detail=document.createElement('div');detail.dataset.role='research-status';detail.className='mp-status';
+      row.append(toggle,preset);body.append(row,detail);document.body.append(panel);
     }
     const enabled=GM_getValue(RESEARCH_ENABLED,false)===true;
-    updateText(panel.querySelector('[data-action="toggle"]'),enabled?'自動保存 ON・停止':'自動保存 OFF・開始');
+    const toggle=panel.querySelector('[data-action="toggle"]');
+    toggle.setAttribute('aria-pressed',String(enabled));
+    toggle.setAttribute('aria-label',enabled?'自動保存 ON・停止':'自動保存 OFF・開始');
+    toggle.title=enabled?'自動保存 ON・停止':'自動保存 OFF・開始';
+    updateText(toggle,enabled?'ON':'OFF');
     const preset=panel.querySelector('[data-action="preset"]');if(preset.value!==researchPreset())preset.value=researchPreset();
     const owner=ownerOf(researchKey()),state=owner?researchState(owner):{attempts:0};
-    updateText(panel.querySelector('[data-role="research-status"]'),'v1.7.0｜今日の送信試行 '+state.attempts+'/'+RESEARCH_DAILY+'件｜候補 '+researchQueue.size+'件'+(researchBusy?'｜送信中':'')+'。'+researchMessage);
+    updateText(panel.querySelector('[data-role="research-status"]'),'v1.7.1｜今日 '+state.attempts+'/'+RESEARCH_DAILY+'件｜候補 '+researchQueue.size+'件'+(researchBusy?'｜送信中':'')+'。'+researchMessage);
   }
   function scheduleResearchSend(){
     if(researchTimer!==null||researchBusy||!researchQueue.size)return;
