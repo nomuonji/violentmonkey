@@ -265,5 +265,6 @@
   function schedule(){if(queued)return;queued=true;requestAnimationFrame(()=>{queued=false;scan();});}
   new MutationObserver(schedule).observe(document.body,{childList:true,subtree:true});
   window.addEventListener('popstate',schedule);
+  window.addEventListener('scroll',()=>{if(collection&&!bulk)schedule();},{passive:true,capture:true});
   schedule();
 })();
