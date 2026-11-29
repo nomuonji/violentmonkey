@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         My Portal X Saved Posts
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      1.6.0
+// @version      1.6.1
 // @description  Manually save displayed X likes/bookmarks to your private My Portal inbox.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -37,7 +37,22 @@
     }
     return data.results;
   }
-  if(typeof module==='object'&&module.exports){module.exports={nextBatch,validateBatchResponse};return;}
+  function isHistoryRoute(pathname){
+    return /^\/i\/history(?:\/|$)/.test(pathname);
+  }
+  function resolveSource(pathname,selected=null){
+    const path=pathname.replace(/\/$/,'');
+    if(path==='/i/history')return ['likes','bookmarks'].includes(selected)?selected:null;
+    if(path==='/i/history/likes'||path==='/i/history/bookmarks'){
+      const route=path.endsWith('/likes')?'likes':'bookmarks';
+      // During SPA transitions, conflicting tab selection must not permit a misclassified write.
+      return selected&&selected!==route?null:route;
+    }
+    if(path==='/i/bookmarks'||/^\/i\/bookmarks\/[A-Za-z0-9_-]+$/.test(path))return 'bookmarks';
+    if(/^\/[A-Za-z0-9_]{1,15}\/likes$/.test(path))return 'likes';
+    return null;
+  }
+  if(typeof module==='object'&&module.exports){module.exports={nextBatch,validateBatchResponse,resolveSource,isHistoryRoute};return;}
 
   const ENDPOINT = 'https://my-portal-agent.netlify.app/api/x-saved-posts/capture';
   const KEY = 'xSavedCaptureKey';
@@ -85,10 +100,7 @@
   }
   function source() {
     const path = location.pathname.replace(/\/$/, '');
-    if (path === '/i/history') return historySource();
-    if (path === '/i/bookmarks' || /^\/i\/bookmarks\/[A-Za-z0-9_-]+$/.test(path)) return 'bookmarks';
-    if (/^\/[A-Za-z0-9_]{1,15}\/likes$/.test(path)) return 'likes';
-    return null;
+    return resolveSource(path, isHistoryRoute(path) ? historySource() : null);
   }
   function setKey() {
     const value = prompt('My PortalのX投稿保存専用キーを入力（Violentmonkey内にのみ保存）', '');
@@ -395,7 +407,7 @@
   }
 
   function diagnosticText(origin){
-    const lines=['同期 v1.6.0｜補助 '+(companionStatus?.version||'未確認'),'選択中：'+(origin||'判別不能')+'｜経路 '+location.pathname];
+    const lines=['同期 v1.6.1｜補助 '+(companionStatus?.version||'未確認'),'選択中：'+(origin||'判別不能')+'｜経路 '+location.pathname];
     if(companionStatus){
       for(const op of ['Bookmarks','Likes']){
         const c=companionStatus.counts?.[op]||{};
@@ -485,7 +497,7 @@
       if(bulk)bulk.cancelled=true;
       collection=null;lastResult='';panelPath=scope;
     }
-    if(!origin){if(location.pathname.replace(/\/$/,'')==='/i/history')ensurePanel(null,0);else document.getElementById(PANEL_ID)?.remove();document.querySelectorAll('.'+BUTTON_CLASS).forEach(n=>n.remove());return;}
+    if(!origin){if(isHistoryRoute(location.pathname))ensurePanel(null,0);else document.getElementById(PANEL_ID)?.remove();document.querySelectorAll('.'+BUTTON_CLASS).forEach(n=>n.remove());return;}
     // Collect only after the user explicitly enables temporary manual-scroll collection.
     // No scrolling, clicking, or network activity is generated here.
     const candidates=new Set([...document.querySelectorAll('article[data-testid="tweet"]')].map(identity).filter(Boolean).map(p=>p.postId));
@@ -523,7 +535,7 @@
   }
   let queued=false;
   function schedule(){if(queued)return;queued=true;requestAnimationFrame(()=>{queued=false;scan();});}
-  new MutationObserver(schedule).observe(document.body,{childList:true,subtree:true});
+  new MutationObserver(schedule).observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['aria-selected','aria-current']});
   window.addEventListener('popstate',schedule);
   window.addEventListener('scroll',()=>{if(collection&&!bulk)schedule();},{passive:true,capture:true});
   document.dispatchEvent(new CustomEvent('mp-x-normal-response-replay-v1'));
