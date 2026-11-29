@@ -133,6 +133,14 @@ Xのタイムライン上で投稿を日本語へ翻訳し、選択した英単�
 - **辞書との違い**: 選択語の訳語は機械翻訳であり、辞書的な語義・品詞・発音記号の網羅ではありません。読み上げにはブラウザの音声合成を使用します。
 - **非対応時**: オンライン翻訳への自動フォールバックは行わず、利用不可の理由を表示します。端末・ブラウザ条件による制約があり、Xでの実機E2E検証は未実施です。
 
+### My Portal X Saved Posts
+
+- Source: [`scripts/x-my-portal-capture.user.js`](./scripts/x-my-portal-capture.user.js)
+- Install / update: https://raw.githubusercontent.com/nomuonji/violentmonkey/main/scripts/x-my-portal-capture.user.js
+- Xのいいね・ブックマーク一覧に「＋ Portal」を表示します。押した投稿の表示済みデータだけをMy Portalへ保存します。自動スクロール・自動クリック・X API通信・X認証情報の読み取りはありません。元のいいね・ブックマークは変更しません。
+- 初回はMy Portalの [/social-archive](https://my-portal-agent.netlify.app/social-archive) にある受信箱で専用送信キーを発行し、Violentmonkeyのメニューで設定してください。省略本文は省略として保存します。キーは公開リポジトリに保存しないでください。
+- Xの表示構造が変わるとボタンや取得項目に影響する可能性があります。利用規約に従って使用してください。
+
 ### X Lightweight
 
 X の不要 UI や画面効果を減らし、動画をクリックしただけでポスト詳細 URL に遷移する挙動を抑止します。
@@ -221,6 +229,7 @@ violentmonkey/
 │   ├── bilibili-minimal.user.js
 │   ├── chatgpt-lightweight.user.js
 │   ├── sns-post-stock.user.js
+│   ├── x-my-portal-capture.user.js
 │   ├── x-inline-translator.user.js
 │   ├── x-lightweight.user.js
 │   ├── youtube-preference-pusher.user.js
