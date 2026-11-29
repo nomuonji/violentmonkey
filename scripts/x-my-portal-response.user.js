@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         My Portal X Response Companion
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      1.1.0
+// @version      1.1.1
 // @description  Observe normal X saved-post responses locally; no requests or credentials.
 // @match        https://x.com/*
 // @run-at       document-start
@@ -148,10 +148,10 @@
 
 
   const EVENT='mp-x-normal-response-v1', REQUEST='mp-x-normal-response-replay-v1';
-  const MAX_CACHE=400;
+  const MAX_CACHE=2000;
   const cache=new Map();
   const counts={Bookmarks:{responses:0,parsed:0,empty:0,errors:0},Likes:{responses:0,parsed:0,empty:0,errors:0}};
-  function status(){document.dispatchEvent(new CustomEvent('mp-x-normal-response-status-v1',{detail:JSON.stringify({version:'1.1.0',counts})}));}
+  function status(){document.dispatchEvent(new CustomEvent('mp-x-normal-response-status-v1',{detail:JSON.stringify({version:'1.1.1',counts})}));}
   function extract(data,operation) {
     const d=data?.data;
     const instructions=operation==='Bookmarks'?d?.bookmark_timeline_v2?.timeline?.instructions:
