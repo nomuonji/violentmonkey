@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         My Portal X Saved Posts
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      1.1.0
+// @version      1.2.0
 // @description  Manually save displayed X likes/bookmarks to your private My Portal inbox.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -22,7 +22,7 @@
   const KEY = 'xSavedCaptureKey';
   const KEY_RE = /^xcap\.[a-f0-9]{64}\.[a-f0-9]{64}$/;
   const BUTTON_CLASS = 'mp-x-saved-capture';
-  const saved = new Set();
+  const saved = new Map(); // source:postId -> outcome from the latest confirmed Portal response
   const pending = new Set();
   const PANEL_ID = 'mp-x-bulk-sync';
   let bulk = null;
@@ -43,10 +43,12 @@
     if (!KEY_RE.test(key)) { alert('送信キーの形式が正しくありません'); return false; }
     GM_setValue(KEY, key);
     saved.clear();
+    lastResult='';
+    repaint();
     return true;
   }
   GM_registerMenuCommand('My Portal X保存：送信キー設定', setKey);
-  GM_registerMenuCommand('My Portal X保存：送信キー削除', () => { GM_setValue(KEY, ''); saved.clear(); });
+  GM_registerMenuCommand('My Portal X保存：送信キー削除', () => { GM_setValue(KEY, ''); saved.clear(); lastResult=''; repaint(); });
   GM_registerMenuCommand('My Portal X保存：受信箱を開く', () => window.open('https://my-portal-agent.netlify.app/social-archive', '_blank', 'noopener,noreferrer'));
   // Only the outer post. Never expand a quoted card or click "Show more".
   const own = (article, node) => node.closest('article') === article && !node.closest('div[role="link"]');
@@ -101,7 +103,7 @@
       onload:r=>{
         let data;try{data=JSON.parse(r.responseText);}catch{reject(Error('受信APIが未公開か、応答形式が不正です'));return;}
         if(r.status===401){reject(Object.assign(Error('送信キーが無効です。再設定してください'),{status:401}));return;}
-        if(r.status<200||r.status>=300||data.ok!==true||data.postId!==payload.postId){reject(Object.assign(Error(data.error||'HTTP '+r.status),{status:r.status}));return;}
+        if(r.status<200||r.status>=300||data.ok!==true||data.postId!==payload.postId||typeof data.duplicate!=='boolean'){reject(Object.assign(Error(data.error||'HTTP '+r.status),{status:r.status}));return;}
         resolve(data);
       },
       onerror:()=>reject(Error('My Portalとの通信に失敗しました')),
@@ -139,6 +141,13 @@
     for (const button of document.querySelectorAll('.'+BUTTON_CLASS)) paint(button,button.dataset.capture);
     schedule();
   }
+  function recordOutcome(id,response,key) {
+    if (GM_getValue(KEY,'')!==key) return;
+    saved.set(id,response.duplicate?'existing':'new');
+  }
+  function runSummary(run) {
+    return '新規保存 '+run.created+'件｜既存登録済み '+run.updated+'件｜失敗 '+run.failed+'件';
+  }
   async function bulkSync(event) {
     event.preventDefault(); event.stopPropagation();
     if (!event.isTrusted || bulk || pending.size) return;
@@ -151,7 +160,7 @@
     if (!posts.length) {lastResult='保存対象の投稿がありません';schedule();return;}
     if (!KEY_RE.test(String(GM_getValue(KEY,'')||''))&&!setKey()) return;
     const key=String(GM_getValue(KEY,''));
-    const run={path,origin,total:posts.length,processed:0,created:0,updated:0,failed:0,cancelled:false,error:''};
+    const run={path,origin,total:posts.length,processed:0,created:0,updated:0,failed:0,existingStreak:0,firstExisting:null,cancelled:false,error:''};
     bulk=run; lastResult=''; repaint();
     // Sequential requests go only to My Portal. No automatic retries or X requests.
     try {
@@ -161,11 +170,16 @@
         pending.add(id);repaint();
         try {
           const response=await send(payload,key);
-          if(response.duplicate)run.updated++;else run.created++;
-          saved.add(id);
+          if(response.duplicate){
+            run.updated++;run.existingStreak++;
+            if(run.firstExisting===null)run.firstExisting=run.processed+1;
+          }else{run.created++;run.existingStreak=0;}
+          recordOutcome(id,response,key);
           if(collection?.path===path){collection.posts.delete(payload.postId);collection.done.add(payload.postId);}
         } catch(error) {
           run.failed++;
+          run.existingStreak=0;
+          if(GM_getValue(KEY,'')===key)saved.set(id,'failed');
           run.error=error.message;
           // Stop on transport, authentication, server or unexpected errors; leave unsent posts intact.
           if (error.status!==400) {run.processed++;break;}
@@ -174,7 +188,17 @@
       }
     } finally {
       const remaining=run.total-run.processed;
-      if(location.pathname===path)lastResult='新規 '+run.created+'件・更新 '+run.updated+'件・失敗 '+run.failed+'件・未送信 '+remaining+'件'+(snapshot.skipped?'（取得不可 '+snapshot.skipped+'件）':'')+(run.error?'｜'+run.error:'');
+      if(location.pathname===path&&GM_getValue(KEY,'')===key){
+        const complete=remaining===0&&!run.failed&&!snapshot.skipped&&!collection?.full;
+        const status=complete
+          ? (run.created===0?'今回の対象は全件登録済みでした。':'今回の対象は全件同期完了。')
+          : '未確認・未送信の投稿が残っています。';
+        lastResult=runSummary(run)+'｜未送信 '+remaining+'件｜取得不可 '+snapshot.skipped+'件。'+status
+          +(run.firstExisting!==null?' 最初の既存投稿：'+run.firstExisting+'件目。':'')
+          +(run.existingStreak?' 末尾の連続既存：'+run.existingStreak+'件。':'')
+          +(collection?.full?' 収集上限に到達。':'')
+          +(run.error?'｜'+run.error:'');
+      }
       bulk=null;repaint();
     }
   }
@@ -212,13 +236,18 @@
     updateText(collect,collection?'手動収集を終了':'手動スクロール収集');
     cancel.hidden=!bulk;cancel.disabled=Boolean(bulk?.cancelled);
     updateText(cancel,bulk?.cancelled?'停止中…':'停止');
-    updateText(detail,bulk?'新規 '+bulk.created+'件・更新 '+bulk.updated+'件・失敗 '+bulk.failed+'件':(collection?'手動収集 '+total+'/'+COLLECTION_LIMIT+'件'+(collection.full?'（上限到達）':'')+'。'+(lastResult?' '+lastResult:''):(lastResult||'現在表示されている投稿を保存（Xへの追加通信なし）')));
+    updateText(detail,bulk?runSummary(bulk)+(bulk.existingStreak?'｜連続既存 '+bulk.existingStreak+'件':''):(collection?'手動収集 '+total+'/'+COLLECTION_LIMIT+'件'+(collection.full?'（上限到達）':'')+'。'+(lastResult?' '+lastResult:''):(lastResult||'現在表示されている投稿を保存（Xへの追加通信なし）')));
   }
 
   function paint(button,id) {
     button.disabled=Boolean(bulk)||pending.has(id);
-    updateText(button,pending.has(id)?'保存中…':saved.has(id)?'Portal ✓':'＋ Portal');
-    button.title=saved.has(id)?'My Portalに保存済み（再保存可能）':'表示中の投稿をMy Portalへ保存';
+    const status=saved.get(id);
+    const labels={existing:'既存 ✓',new:'新規 ✓',failed:'同期失敗'};
+    const titles={existing:'同期前からMy Portalに登録されていた投稿（再保存可能）',new:'今回My Portalに新規保存した投稿（再保存可能）',failed:'直近の同期に失敗。再試行できます'};
+    updateText(button,pending.has(id)?'保存中…':labels[status]||'＋ Portal');
+    button.title=titles[status]||'表示中の投稿をMy Portalへ保存（未確認）';
+    button.style.color=status==='existing'?'#0a9b70':status==='new'?'#1d9bf0':status==='failed'?'#e5484d':'inherit';
+    button.style.fontWeight=status?'700':'400';
   }
   function scan() {
     const origin=source();
@@ -237,7 +266,7 @@
       const existing=article.querySelector('.'+BUTTON_CLASS);
       if(!id){existing?.remove();continue;}
       const composite=origin+':'+id.postId;
-      if(existing && existing.dataset.capture===composite)continue;
+      if(existing && existing.dataset.capture===composite){paint(existing,composite);continue;}
       existing?.remove();
       const group=one(article,'[role="group"]');
       if(!group)continue;
@@ -254,8 +283,9 @@
         let payload;
         try{payload=extract(article,current);}catch(e){alert(e.message);return;}
         pending.add(composite);paint(button,composite);schedule();
-        try{await send(payload,String(GM_getValue(KEY,'')));saved.add(composite);}
-        catch(e){alert('My Portal：'+e.message);}
+        const key=String(GM_getValue(KEY,''));
+        try{recordOutcome(composite,await send(payload,key),key);}
+        catch(e){if(GM_getValue(KEY,'')===key)saved.set(composite,'failed');alert('My Portal：'+e.message);}
         finally{pending.delete(composite);paint(button,composite);const live=article.querySelector('.'+BUTTON_CLASS);if(live?.dataset.capture===composite)paint(live,composite);schedule();}
       });
       group.appendChild(button);
