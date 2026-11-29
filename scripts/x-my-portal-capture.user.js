@@ -87,7 +87,7 @@
       const isVideo=n.tagName==='VIDEO';
       const url=isVideo?n.poster:n.currentSrc||n.src;
       const videoUrl=isVideo?(n.currentSrc||n.src||''):'';
-      const type=isVideo?(n.loop&&n.muted?'gif':'video'):'photo';
+      const type=isVideo?(n.closest('[data-testid="videoPlayer"]')?.querySelector('[aria-label="GIF"],[data-testid="gifLabel"]')?'gif':'video'):'photo';
       let image='',video='';
       try{const u=new URL(url);if(u.protocol==='https:'&&u.hostname==='pbs.twimg.com')image=u.href;}catch{}
       try{const u=new URL(videoUrl);if(u.protocol==='https:'&&u.hostname==='video.twimg.com')video=u.href;}catch{}
