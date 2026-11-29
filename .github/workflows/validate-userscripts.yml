@@ -30,3 +30,6 @@ jobs:
             echo "Checking $file"
             node --check "$file"
           done < <(find scripts -type f -name '*.user.js' -print | sort)
+
+      - name: Test saved-post response parser
+        run: node --test tests/x-my-portal-response.test.js

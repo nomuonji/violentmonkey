@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         My Portal X Saved Posts
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      1.3.0
+// @version      1.4.0
 // @description  Manually save displayed X likes/bookmarks to your private My Portal inbox.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -30,8 +30,36 @@
   let panelPath = '';
   let collection = null;
   const COLLECTION_LIMIT = 200;
+  const responseCache=new Map();
+  const RESPONSE_EVENT='mp-x-normal-response-v1';
+  document.addEventListener(RESPONSE_EVENT,event=>{
+    try{
+      if(typeof event.detail!=='string'||event.detail.length>16000000)return;
+      const items=JSON.parse(event.detail);
+      if(!Array.isArray(items)||items.length>400)return;
+      for(const item of items){
+        if(!['Bookmarks','Likes'].includes(item?.operation)||!/^\d{1,24}$/.test(item.postId)||item.entryIdMatchesPostId!==true||!['legacy.full_text','note_tweet.note_tweet_results.result.text'].includes(item.textSourceField)||typeof item.text!=='string')continue;
+        const key=item.operation+':'+item.postId;
+        const old=responseCache.get(key);
+        if(old?.textSourceField?.startsWith('note_tweet')&&!item.textSourceField.startsWith('note_tweet'))continue;
+        responseCache.delete(key);responseCache.set(key,item);
+      }
+      while(responseCache.size>400)responseCache.delete(responseCache.keys().next().value);
+      schedule();
+    }catch{}
+  });
+  function historySource(){
+    const tabs=[...document.querySelectorAll('[role="tab"][aria-selected="true"],[role="tab"][aria-current="page"]')];
+    for(const tab of tabs){
+      const label=(tab.innerText||tab.getAttribute('aria-label')||'').trim();
+      if(/^(いいね|Likes)$/.test(label))return 'likes';
+      if(/^(ブックマーク|Bookmarks)$/.test(label))return 'bookmarks';
+    }
+    return null;
+  }
   function source() {
     const path = location.pathname.replace(/\/$/, '');
+    if (path === '/i/history') return historySource();
     if (path === '/i/bookmarks' || /^\/i\/bookmarks\/[A-Za-z0-9_-]+$/.test(path)) return 'bookmarks';
     if (/^\/[A-Za-z0-9_]{1,15}\/likes$/.test(path)) return 'likes';
     return null;
@@ -146,6 +174,32 @@
     return ctx;
   }
 
+
+  function responsePayload(item){
+    const author=item.author||{};
+    const mediaDetails=(Array.isArray(item.media)?item.media:[]).map(m=>({
+      type:m.type==='animated_gif'?'gif':m.type,url:m.mediaUrl,alt:m.altText,mediaId:m.mediaId,width:m.width,height:m.height,durationMs:m.durationMs,videoVariants:m.videoVariants
+    })).filter(m=>['photo','gif','video'].includes(m.type));
+    const metrics={};
+    for(const [k,v] of Object.entries({replies:item.counters?.reply_count,reposts:item.counters?.retweet_count,likes:item.counters?.favorite_count,quotes:item.counters?.quote_count,bookmarks:item.counters?.bookmark_count,views:item.viewCount})){
+      if(v!==null&&v!==undefined&&/^\d+$/.test(String(v)))metrics[k]=String(v);
+    }
+    const provenance={textSourceField:item.textSourceField,observedAt:item.observedAt,operation:item.operation};
+    const ctx={author:{displayName:author.name,userId:author.userId,avatarUrl:author.avatarUrl,bio:author.bio,verified:author.verified,followersCount:author.followersCount,followingCount:author.followingCount},language:item.language,replyToPostId:item.replyToPostId,mediaDetails,
+      links:(item.entities?.urls||[]).map(u=>({url:u.expandedUrl||u.url,label:u.displayUrl||''})),
+      hashtags:(item.entities?.hashtags||[]).map(t=>'#'+t),mentions:(item.entities?.mentions||[]).filter(m=>m.handle).map(m=>'@'+m.handle)};
+    if(item.quote?.author?.handle&&item.quote.postId!==item.postId){
+      const q=responsePayload({...item.quote,quote:null,operation:item.operation,observedAt:item.observedAt});
+      ctx.quote={postId:item.quote.postId,handle:item.quote.author.handle,postedAt:item.quote.createdAt,text:q.text,truncated:q.truncated,provenance:q.provenance,mediaDetails:q.context.mediaDetails};
+    }
+    return {text:item.text,metrics,media:mediaDetails.map(m=>m.url).filter(Boolean).slice(0,8),context:ctx,provenance,truncated:!item.textSourceField?.startsWith('note_tweet')};
+  }
+  function matchingResponse(id,origin){
+    const item=responseCache.get((origin==='likes'?'Likes':'Bookmarks')+':'+id.postId);
+    if(!item||item.author?.handle?.toLowerCase()!==id.handle.toLowerCase())return null;
+    return item;
+  }
+
   function extract(article, origin) {
     const id = identity(article);
     if (!id) throw Error('投稿IDを確認できません');
@@ -153,14 +207,23 @@
     const media = [...article.querySelectorAll('[data-testid="tweetPhoto"] img, video[poster]')]
       .filter(n=>own(article,n)).map(n=>n.tagName==='VIDEO'?n.poster:n.currentSrc||n.src)
       .filter(u=>{try{return new URL(u).hostname==='pbs.twimg.com';}catch{return false;}});
-    if (!text && !media.length) throw Error('表示中の本文・画像を確認できません');
+    const response=matchingResponse(id,origin);
+    if (!text && !media.length && !response?.text) throw Error('表示中の本文・画像を確認できません');
     const metrics = {};
     for (const [field,selector] of Object.entries({likes:'[data-testid="like"],[data-testid="unlike"]',reposts:'[data-testid="retweet"],[data-testid="unretweet"]',replies:'[data-testid="reply"]',bookmarks:'[data-testid="bookmark"],[data-testid="removeBookmark"]',views:'a[href$="/analytics"]',quotes:'[data-testid="quoteCount"]'})) {
       const el = one(article, selector);
       const value = (el?.innerText || '').trim();
       if (value) metrics[field] = value;
     }
-    return {...id, source:origin,text,media:[...new Set(media)].slice(0,8),metrics,context:displayedContext(article,id),truncated:Boolean(one(article,'[data-testid="tweet-text-show-more-link"]'))};
+    const dom={...id,source:origin,text,media:[...new Set(media)].slice(0,8),metrics,context:displayedContext(article,id),truncated:Boolean(one(article,'[data-testid="tweet-text-show-more-link"]')),provenance:{textSourceField:'dom'}};
+    if(!response)return dom;
+    const r=responsePayload(response);
+    const useResponse=r.provenance.textSourceField.startsWith('note_tweet')||(!text||r.text.length>=text.length);
+    const context={...dom.context,...r.context,author:{...dom.context.author,...Object.fromEntries(Object.entries(r.context.author).filter(([,v])=>v!==null&&v!==undefined))}};
+    for(const k of ['links','hashtags','mentions','mediaDetails'])if(!r.context[k]?.length&&dom.context[k]?.length)context[k]=dom.context[k];
+    if(context.quote&&dom.context.quote?.postId===context.quote.postId&&dom.context.quote.text?.length>context.quote.text?.length&&!context.quote.provenance?.textSourceField?.startsWith('note_tweet'))context.quote=dom.context.quote;
+    if(context.missing)context.missing=context.missing.filter(m=>!(m==='投稿者表示名'&&context.author.displayName)&&!(m==='プロフィール画像'&&context.author.avatarUrl)&&!(m==='引用投稿ID'&&context.quote));
+    return {...dom,postedAt:response.createdAt||dom.postedAt,text:useResponse?r.text:dom.text,truncated:useResponse?r.truncated:dom.truncated,provenance:useResponse?r.provenance:dom.provenance,metrics:{...dom.metrics,...r.metrics},media:r.media.length?r.media:dom.media,context};
   }
   function send(payload,key) {
     return new Promise((resolve,reject)=>GM_xmlhttpRequest({
@@ -255,7 +318,7 @@
       }
     } finally {
       const remaining=run.total-run.processed;
-      if(location.pathname===path&&GM_getValue(KEY,'')===key){
+      if(location.pathname===path&&source()===origin&&GM_getValue(KEY,'')===key){
         const complete=remaining===0&&!run.failed&&!snapshot.skipped&&!collection?.full;
         const status=complete
           ? (run.created===0?'今回の対象は全件登録済みでした。':'今回の対象は全件同期完了。')
@@ -303,7 +366,8 @@
     updateText(collect,collection?'手動収集を終了':'手動スクロール収集');
     cancel.hidden=!bulk;cancel.disabled=Boolean(bulk?.cancelled);
     updateText(cancel,bulk?.cancelled?'停止中…':'停止');
-    updateText(detail,bulk?runSummary(bulk)+(bulk.existingStreak?'｜連続既存 '+bulk.existingStreak+'件':''):(collection?'手動収集 '+total+'/'+COLLECTION_LIMIT+'件'+(collection.full?'（上限到達）':'')+'。'+(lastResult?' '+lastResult:''):(lastResult||'現在表示されている投稿を保存（Xへの追加通信なし）')));
+    const observed=[...responseCache.values()].filter(p=>p.operation===(origin==='likes'?'Likes':'Bookmarks')).length;
+    updateText(detail,bulk?runSummary(bulk)+(bulk.existingStreak?'｜連続既存 '+bulk.existingStreak+'件':''):(collection?'手動収集 '+total+'/'+COLLECTION_LIMIT+'件'+(collection.full?'（上限到達）':'')+'。'+(lastResult?' '+lastResult:''):(lastResult||'通常応答 '+observed+'件観測｜未観測はDOM取得（追加X通信なし）')));
   }
 
   function paint(button,id) {
@@ -318,9 +382,10 @@
   }
   function scan() {
     const origin=source();
-    if(panelPath!==location.pathname){
+    const scope=location.pathname+':'+(origin||'');
+    if(panelPath!==scope){
       if(bulk)bulk.cancelled=true;
-      collection=null;lastResult='';panelPath=location.pathname;
+      collection=null;lastResult='';panelPath=scope;
     }
     if(!origin){document.getElementById(PANEL_ID)?.remove();document.querySelectorAll('.'+BUTTON_CLASS).forEach(n=>n.remove());return;}
     // Collect only after the user explicitly enables temporary manual-scroll collection.
@@ -363,5 +428,6 @@
   new MutationObserver(schedule).observe(document.body,{childList:true,subtree:true});
   window.addEventListener('popstate',schedule);
   window.addEventListener('scroll',()=>{if(collection&&!bulk)schedule();},{passive:true,capture:true});
+  document.dispatchEvent(new CustomEvent('mp-x-normal-response-replay-v1'));
   schedule();
 })();
