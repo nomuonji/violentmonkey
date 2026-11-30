@@ -435,18 +435,30 @@
   // Read only the dedicated rendered body, never the entire page or its replies.
   function xArticleParts(article) {
     const own = xOwnScope(article);
+    // Preview cards may themselves be clickable role=link containers. Exclude
+    // quoted posts, but allow a card without a quoted author's identity.
+    const articleScope = el => {
+      if (el.closest('article[data-testid="tweet"]') !== article) return false;
+      const link = el.closest('div[role="link"]');
+      return !link || !article.contains(link) || !link.querySelector('[data-testid="User-Name"], [data-testid="tweetText"]');
+    };
     const view = [...article.querySelectorAll('[data-testid="twitterArticleReadView"]')].find(own);
     const titleNode = [...article.querySelectorAll('[data-testid="twitter-article-title"]')].find(own) ||
       view?.querySelector('h1');
     const body = [...(view || article).querySelectorAll('[data-testid="twitterArticleRichTextView"]')].find(own);
     const articleLink = [...article.querySelectorAll('a[href*="/article/"]')].find(a => {
-      if (!own(a) || a.closest('[data-testid="tweetText"], [data-testid="twitterArticleRichTextView"]')) return false;
+      if (!articleScope(a) || a.closest('[data-testid="tweetText"], [data-testid="twitterArticleRichTextView"]')) return false;
       const u = new URL(a.href, location.origin);
       return u.origin === location.origin &&
         /^\/(?:[A-Za-z0-9_]{1,15}|i)\/article\/[^/]+(?:\/media\/\d+)?\/?$/.test(u.pathname);
     });
-    const card = [...article.querySelectorAll('[data-testid="articlePreview"], [data-testid="articleCard"], [data-testid="twitterArticlePreview"]')].find(own);
-    const detected = Boolean(view || titleNode || body || articleLink || card);
+    const card = [...article.querySelectorAll('[data-testid="articlePreview"], [data-testid="articleCard"], [data-testid="twitterArticlePreview"]')].find(articleScope);
+    const status = xStatusLink(article);
+    const statusId = status && new URL(status.href, location.origin).pathname.match(/\/status\/(\d+)/)?.[1];
+    const linkedId = articleLink && new URL(articleLink.href, location.origin).pathname.match(/\/article\/(\d+)/)?.[1];
+    const ordinaryText = [...article.querySelectorAll('[data-testid="tweetText"]')].find(own);
+    const detected = Boolean(view || titleNode || body ||
+      ((articleLink || card) && (!ordinaryText?.innerText?.trim() || (statusId && linkedId === statusId))));
     const title = titleNode?.innerText?.trim() || '';
     const text = body?.innerText?.replace(/\u00a0/g, ' ').trim() || '';
     return { detected, title, text, body, articleLink, view };
@@ -472,7 +484,7 @@
     const own = xOwnScope(article);
     const articleParts = xArticleParts(article);
     const link = xStatusLink(article);
-    let href = link ? absUrl(link.getAttribute('href')) : '';
+    const href = link ? new URL(link.href, location.origin).pathname : '';
     let idMatch = href.match(/\/([A-Za-z0-9_]{1,15})\/status\/(\d+)(?:\/analytics)?\/?$/);
     // A rendered reading view can have an article media link instead of a
     // status link. Only use it when its author and ID match the actual detail URL.
@@ -545,7 +557,7 @@
       url: 'https://x.com/' + idMatch[1] + '/status/' + idMatch[2],
       author: { name, handle: '@' + idMatch[1] },
       text,
-      ...(articleParts.detected ? { rawText: articleComplete ? text : '', isXArticle: true, articleIncomplete: !articleComplete } : {}),
+      ...(articleParts.detected ? { isXArticle: true, articleIncomplete: !articleComplete } : {}),
       lang: (articleComplete ? articleParts.body : textEl)?.getAttribute('lang') || '',
       createdAt: time ? time.getAttribute('datetime') : '',
       metrics,
