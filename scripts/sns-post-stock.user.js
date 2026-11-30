@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SNS Post Stock (X / Threads)
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      1.4.2
+// @version      1.4.3
 // @description  One tap on 📌 saves X / Threads posts directly to a Notion database (text, author, metrics, media, links and tags).
 // @author       nomuonji
 // @match        https://x.com/*
@@ -31,7 +31,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.4.2';
+  const VERSION = '1.4.3';
 
   // ---- Settings / Notion API ---------------------------------------------
   const TOKEN_KEY = 'notionApiToken';
@@ -416,13 +416,47 @@
     // Elements inside a quoted post card belong to the quote, not the post.
     return el => {
       const quote = el.closest('div[role="link"]');
-      return !quote || !article.contains(quote);
+      return el.closest('article[data-testid="tweet"]') === article &&
+        (!quote || !article.contains(quote));
     };
   }
 
   function xStatusLink(article) {
-    const time = article.querySelector('a[href*="/status/"] time');
-    return time ? time.closest('a') : article.querySelector('a[href*="/status/"]');
+    const own = xOwnScope(article);
+    const links = [...article.querySelectorAll('a[href*="/status/"]')].filter(a =>
+      own(a) && !a.closest('[data-testid="twitterArticleRichTextView"], [data-testid="tweetText"]') &&
+      /^\/[A-Za-z0-9_]{1,15}\/status\/\d+(?:\/analytics)?\/?$/.test(new URL(a.href, location.origin).pathname));
+    return links.find(a => a.querySelector('time')) ||
+      links.find(a => new URL(a.href, location.origin).pathname.endsWith('/analytics')) ||
+      links[0] || null;
+  }
+
+  // X Articles are not NoteTweets. A timeline card is not the article body.
+  // Read only the dedicated rendered body, never the entire page or its replies.
+  function xArticleParts(article) {
+    const own = xOwnScope(article);
+    const view = [...article.querySelectorAll('[data-testid="twitterArticleReadView"]')].find(own);
+    const titleNode = [...article.querySelectorAll('[data-testid="twitter-article-title"]')].find(own) ||
+      view?.querySelector('h1');
+    const body = [...(view || article).querySelectorAll('[data-testid="twitterArticleRichTextView"]')].find(own);
+    const articleLink = [...article.querySelectorAll('a[href*="/article/"]')].find(a => {
+      if (!own(a) || a.closest('[data-testid="tweetText"], [data-testid="twitterArticleRichTextView"]')) return false;
+      const u = new URL(a.href, location.origin);
+      return u.origin === location.origin &&
+        /^\/(?:[A-Za-z0-9_]{1,15}|i)\/article\/[^/]+(?:\/media\/\d+)?\/?$/.test(u.pathname);
+    });
+    const card = [...article.querySelectorAll('[data-testid="articlePreview"], [data-testid="articleCard"], [data-testid="twitterArticlePreview"]')].find(own);
+    const detected = Boolean(view || titleNode || body || articleLink || card);
+    const title = titleNode?.innerText?.trim() || '';
+    const text = body?.innerText?.replace(/\u00a0/g, ' ').trim() || '';
+    return { detected, title, text, body, articleLink, view };
+  }
+
+  function xArticleDetailMatches(post) {
+    const path = location.pathname.replace(/\/$/, '');
+    const handle = post.author?.handle?.replace(/^@/, '');
+    return !!handle && ["/" + handle + "/status/" + post.postId,
+      "/" + handle + "/article/" + post.postId].some(p => p.toLowerCase() === path.toLowerCase());
   }
 
   function xMore(article) {
@@ -436,10 +470,17 @@
   }
   function xExtract(article) {
     const own = xOwnScope(article);
-    const link = [...article.querySelectorAll('a[href*="/status/"]')]
-      .find(a => a.querySelector('time') && own(a)) || xStatusLink(article);
-    const href = link ? absUrl(link.getAttribute('href')) : location.href;
-    const idMatch = href.match(/\/([^/]+)\/status\/(\d+)/);
+    const articleParts = xArticleParts(article);
+    const link = xStatusLink(article);
+    let href = link ? absUrl(link.getAttribute('href')) : '';
+    let idMatch = href.match(/\/([A-Za-z0-9_]{1,15})\/status\/(\d+)(?:\/analytics)?\/?$/);
+    // A rendered reading view can have an article media link instead of a
+    // status link. Only use it when its author and ID match the actual detail URL.
+    if (!idMatch && articleParts.view && articleParts.articleLink) {
+      const candidate = new URL(articleParts.articleLink.href, location.origin).pathname
+        .match(/^\/([A-Za-z0-9_]{1,15})\/article\/(\d+)(?:\/media\/\d+)?\/?$/);
+      if (candidate && xArticleDetailMatches({author:{handle:candidate[1]},postId:candidate[2]})) idMatch = candidate;
+    }
     if (!idMatch) return null;
     const time = link && link.querySelector('time');
 
@@ -451,6 +492,11 @@
     }
 
     const textEl = [...article.querySelectorAll('[data-testid="tweetText"]')].find(own);
+    const articleComplete = articleParts.detected && Boolean(articleParts.view && articleParts.title &&
+      articleParts.text && articleParts.body && xArticleDetailMatches({author:{handle:idMatch[1]},postId:idMatch[2]}));
+    const text = articleParts.detected
+      ? [articleParts.title, articleComplete ? articleParts.text : ''].filter(Boolean).join('\n\n')
+      : (textEl ? richText(textEl) : '');
     const metrics = {};
     article.querySelectorAll('[role="group"] [data-testid]').forEach(btn => {
       const key = X_METRICS[btn.getAttribute('data-testid')];
@@ -471,7 +517,8 @@
       media.push({ type: 'video', poster: video.poster || '', url: video.src && !video.src.startsWith('blob:') ? video.src : '' });
     });
 
-    const links = textEl ? [...textEl.querySelectorAll('a[href]')]
+    const linkRoot = articleComplete ? articleParts.body : textEl;
+    const links = linkRoot ? [...linkRoot.querySelectorAll('a[href]')]
       .map(a => ({ text: a.textContent.replace(/…$/, ''), url: absUrl(a.getAttribute('href')) })) : [];
     const card = [...article.querySelectorAll('[data-testid="card.wrapper"] a[href]')].find(own);
     if (card) links.push({ text: richText(card).slice(0, 300), url: absUrl(card.getAttribute('href')), card: true });
@@ -497,14 +544,15 @@
       postId: idMatch[2],
       url: 'https://x.com/' + idMatch[1] + '/status/' + idMatch[2],
       author: { name, handle: '@' + idMatch[1] },
-      text: textEl ? richText(textEl) : '',
-      lang: textEl ? textEl.getAttribute('lang') || '' : '',
+      text,
+      ...(articleParts.detected ? { rawText: articleComplete ? text : '', isXArticle: true, articleIncomplete: !articleComplete } : {}),
+      lang: (articleComplete ? articleParts.body : textEl)?.getAttribute('lang') || '',
       createdAt: time ? time.getAttribute('datetime') : '',
       metrics,
       media,
       links,
       quoted,
-      truncated: Boolean(xMore(article)),
+      truncated: articleParts.detected ? !articleComplete : Boolean(xMore(article)),
       context: social ? social.textContent.trim() : '',
       isReply: /Replying to|返信先/.test(article.textContent.slice(0, 400))
     };
@@ -516,7 +564,8 @@
     if (!group) return;
     const link = xStatusLink(article);
     const m = link && link.getAttribute('href').match(/\/status\/(\d+)/);
-    placeButton(group, () => xExtract(article), m ? 'x:' + m[1] : '');
+    const articlePost = !m && xArticleParts(article).view ? xExtract(article) : null;
+    placeButton(group, () => xExtract(article), m ? 'x:' + m[1] : articlePost ? 'x:' + articlePost.postId : '');
   }
 
   // ---- Threads -----------------------------------------------------------
@@ -800,10 +849,29 @@
 
   function learningDetailMatches(post) {
     const path = location.pathname.replace(/\/$/, '');
-    return path.endsWith((post.platform === 'x' ? '/status/' : '/post/') + post.postId);
+    return post.platform === 'x' ? xArticleDetailMatches(post) : path.endsWith('/post/' + post.postId);
   }
 
   async function fullLearningPost(initial, btn) {
+    if (initial.isXArticle) {
+      if (initial.articleIncomplete || !initial.text.trim()) {
+        if (!learningDetailMatches(initial)) {
+          window.open(initial.url, '_blank', 'noopener,noreferrer');
+          throw Error('X記事のプレビューです。開いた記事詳細で本文を表示してから「学」を押してください');
+        }
+        throw Error('X記事の本文が未表示です。読み込み完了後に「学」を押してください');
+      }
+      // Re-read the same rendered article after a short interval. This guards
+      // against a route change or a still-changing reading view, without X requests.
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const current = btn._extract();
+      if (!current || current.postId !== initial.postId || !current.isXArticle ||
+          current.articleIncomplete || current.truncated || current.text !== initial.text ||
+          !learningDetailMatches(current)) {
+        throw Error('X記事の本文がまだ確定していません。読み込み後に再試行してください');
+      }
+      return current;
+    }
     const root = btn.closest(initial.platform === 'x' ? 'article[data-testid="tweet"]' : '[data-pressable-container="true"]');
     const extract = initial.platform === 'x' ? xExtract : thExtract;
     const selector = initial.platform === 'x' ? 'article[data-testid="tweet"]' : '[data-pressable-container="true"]';
@@ -846,7 +914,7 @@
     try { post = btn._extract(); } catch (error) {
       toast('投稿の読み取りに失敗しました', 'error'); return;
     }
-    if (!post?.postId || !post?.url || (!post?.text?.trim() && !post?.media?.length)) {
+    if (!post?.postId || !post?.url || (!post?.isXArticle && !post?.text?.trim() && !post?.media?.length)) {
       toast('投稿を読み取れません。投稿詳細を開いて再試行してください', 'error');
       return;
     }
@@ -858,7 +926,7 @@
     btn.textContent = '…';
     try {
       post = await fullLearningPost(post, btn);
-      if (post.truncated !== false) throw Error('本文が省略されているため送信を中止しました');
+      if (post.truncated !== false || (post.isXArticle && (post.articleIncomplete || !post.text.trim()))) throw Error('本文が省略されているため送信を中止しました');
       const result = await learningRequest(post);
       if (!/^[0-9a-f]{64}$/.test(result?.id || '') || !['pending','received'].includes(result?.status)) {
         throw Error('My Portalの保存確認ができませんでした');
