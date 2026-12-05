@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT bounded continuation
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      0.2.0
+// @version      0.2.1
 // @description  Opt-in, bounded follow-ups through the ordinary ChatGPT composer.
 // @author       nomuonji
 // @match        https://chatgpt.com/*
@@ -16,7 +16,7 @@
   const MESSAGE = '現在のイマココと終了条件を照合してください。未達で実行可能な作業が残っている場合は、報告ではなく実作業を再開してください。完了済み・承認待ち・利用制限・安全上の停止条件がある場合は、それを尊重して停止してください。';
   const panel = document.createElement('div');
   panel.style.cssText = 'position:fixed;right:16px;top:90px;z-index:2147483647;background:#202124;color:#fff;border:1px solid #777;border-radius:10px;padding:10px;width:245px;font:13px sans-serif;box-shadow:0 3px 16px #0004';
-  panel.innerHTML = '<strong>継続補助 v0.2</strong><div style="margin-top:8px">最大再開回数 <select data-count style="background:#fff;color:#111;border:1px solid #777"><option>1</option><option selected>3</option><option>5</option></select></div><div style="margin:8px 0">終了後の待機 <select data-delay style="background:#fff;color:#111;border:1px solid #777"><option>10</option><option selected>15</option><option>30</option></select> 秒</div><textarea data-message rows="4" style="width:100%;box-sizing:border-box;color:#111;background:#fff"></textarea><div style="margin-top:8px"><button data-start>継続開始</button> <button data-stop>停止</button></div><div data-detection style="margin-top:8px;font-size:11px;opacity:.85"></div><div data-status role="status" style="margin-top:8px;overflow-wrap:anywhere">停止中</div>';
+  panel.innerHTML = '<strong>継続補助 v0.2.1</strong><div style="margin-top:8px">最大再開回数 <select data-count style="background:#fff;color:#111;border:1px solid #777"><option>1</option><option selected>3</option><option>5</option></select></div><div style="margin:8px 0">終了後の待機 <select data-delay style="background:#fff;color:#111;border:1px solid #777"><option>10</option><option selected>15</option><option>30</option></select> 秒</div><textarea data-message rows="4" style="width:100%;box-sizing:border-box;color:#111;background:#fff"></textarea><div style="margin-top:8px"><button data-start>継続開始</button> <button data-stop>停止</button></div><div data-detection style="margin-top:8px;font-size:11px;opacity:.85"></div><div data-status role="status" style="margin-top:8px;overflow-wrap:anywhere">停止中</div>';
   document.body.append(panel);
   const $ = s => panel.querySelector(s);
   $('[data-message]').value = MESSAGE;
@@ -34,7 +34,7 @@
   const stopButton = () => matching(STOP)[0] || null;
   const sendButton = () => { const found = matching(SEND); return found.length === 1 ? found[0] : null; };
   const isEnabled = b => !!b && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
-  const chatRoute = () => /^\\/(?:g\\/[^/]+\\/)?c\\/[^/]+\\/?$/.test(location.pathname);
+  const chatRoute = () => new RegExp('^/(?:g/[^/]+/)?c/[^/]+/?$').test(location.pathname);
   const hasWarning = () => [...document.querySelectorAll('[role="alertdialog"],[role="dialog"],[data-testid="error-message"],[role="alert"]')].some(el => visible(el) && (el.getAttribute('role') !== 'alert' || !!el.textContent.trim()));
   const value = el => (el?.value ?? el?.textContent ?? '').trim();
   const empty = el => !!el && !value(el) && !el.querySelector('img, [contenteditable="false"]');
