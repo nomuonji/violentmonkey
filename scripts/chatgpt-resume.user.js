@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT bounded continuation
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      0.3.0
+// @version      0.3.1
 // @description  Opt-in, bounded follow-ups through the ordinary ChatGPT composer.
 // @author       nomuonji
 // @match        https://chatgpt.com/*
@@ -25,9 +25,9 @@
     input{width:64px}textarea{width:100%;resize:vertical}button{cursor:pointer;margin:5px 4px 0 0}button:disabled{opacity:.5;cursor:default}
     pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;max-height:180px;overflow:auto;margin:6px 0}details{margin-top:8px}
     [data-status]{margin-top:8px;overflow-wrap:anywhere}
-  </style><section><strong>継続補助 v0.3.0</strong>
+  </style><section><strong>継続補助 v0.3.1</strong>
   <label>最大再開回数 <input data-count type="number" min="1" max="5" value="3"></label>
-  <label>待機時間（秒） <input data-delay type="number" min="10" max="120" value="15"></label>
+  <label>2回目以降の待機（秒） <input data-delay type="number" min="10" max="120" value="15"></label>
   <textarea data-message rows="4"></textarea><div><button data-start>継続開始</button><button data-stop>停止</button></div>
   <div data-status role="status">停止中</div><div data-detection></div>
   <details><summary>検出診断</summary><pre data-debug></pre><button data-copy>診断をコピー</button></details></section>`;
@@ -100,9 +100,10 @@
     if (!Number.isInteger(max) || max < 1 || max > 5 || !Number.isInteger(delay) || delay < 10 || delay > 120) return halt('設定範囲外');
     job = { path: location.pathname, max,
       delay: delay * 1000, message, sent: 0,
-      state: detected === 'generating' ? 'generating' : 'cooldown', since: Date.now(), expires: Date.now() + 60 * 60 * 1000 };
+      state: detected === 'generating' ? 'generating' : 'cooldown', since: Date.now() - (detected === 'idle' ? delay * 1000 : 0), expires: Date.now() + 60 * 60 * 1000 };
     $('[data-start]').disabled = true;
-    status(detected === 'generating' ? '生成終了を監視中' : '待機後に初回の再開メッセージを送信');
+    status(detected === 'generating' ? '生成終了を監視中' : '初回送信を準備中');
+    if (detected === 'idle') safeTick();
   };
   document.addEventListener('click', e => {
     if (!job || !e.isTrusted || !(e.target instanceof Element)) return;
@@ -125,7 +126,21 @@
       else if (now - job.since >= 12000) halt('送信後の生成開始を確認できません。再送しません');
       return;
     }
-    if (job.state === 'prepared') return;
+    if (job.state === 'prepared') {
+      if (document.visibilityState !== 'visible') return halt('タブが非表示');
+      const el = composer(), b = sendButton();
+      if (generating) return halt('別の回答生成が始まりました');
+      if (!el || value(el) !== job.message) return halt('入力内容が変わりました。送信しません');
+      if (detected === 'idle' && isEnabled(b)) {
+        job.sent++; job.state = 'awaiting-start'; job.since = now;
+        status('再開メッセージを送信 (' + job.sent + '/' + job.max + ')');
+        b.click();
+        return;
+      }
+      if (now - job.since >= 10000) return halt('送信ボタンが有効になりません。下書きは残します');
+      status('送信ボタンの有効化を待機中');
+      return;
+    }
     if (detected === 'unknown') {
       if (!job.unknownSince) job.unknownSince = now;
       if (now - job.unknownSince > 15000) return halt('画面状態が判定不能のままです');
@@ -141,7 +156,9 @@
       status('生成終了を検知。待機中');
       return;
     }
-    if (job.state !== 'cooldown' || now - job.since < job.delay) return;
+    if (job.state !== 'cooldown') return;
+    const remaining = Math.ceil((job.delay - (now - job.since)) / 1000);
+    if (remaining > 0) { status('次の送信まで ' + remaining + ' 秒'); return; }
     if (document.visibilityState !== 'visible') return halt('タブが非表示');
     const el = composer();
     if (!empty(el)) return halt('空の入力欄を確認できません');
@@ -154,17 +171,14 @@
     finally { inserting = false; }
     if (job !== active) return;
     if (!inserted || value(el) !== active.message) return halt('入力確認失敗。送信しません');
-    // Allow the ordinary composer to update its send-button state before checking it.
     job.state = 'prepared';
-    setTimeout(() => {
-      if (job !== active) return;
-      const b = sendButton();
-      if (location.pathname !== active.path || document.visibilityState !== 'visible' || hasWarning() || detect() !== 'idle' || composer() !== el || value(el) !== active.message || !isEnabled(b)) return halt('送信条件を確認できません。下書きは残します');
-      active.sent++; active.state = 'awaiting-start'; active.since = Date.now();
-      status(`再開メッセージ送信操作 (${active.sent}/${active.max})`);
-      b.click();
-    }, 400);
+    job.since = Date.now();
+    status('入力済み・送信ボタン確認中');
+    setTimeout(safeTick, 300);
   }
-  tick();
-  setInterval(() => { try { tick(); } catch (e) { halt('例外：' + e.message); } }, 1000);
+  function safeTick() {
+    try { tick(); } catch (e) { halt('例外：' + e.message); }
+  }
+  safeTick();
+  setInterval(safeTick, 500);
 })();
