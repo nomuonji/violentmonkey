@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT bounded continuation
 // @namespace    https://github.com/nomuonji/violentmonkey
-// @version      0.3.1
+// @version      0.3.2
 // @description  Opt-in, bounded follow-ups through the ordinary ChatGPT composer.
 // @author       nomuonji
 // @match        https://chatgpt.com/*
@@ -25,11 +25,11 @@
     input{width:64px}textarea{width:100%;resize:vertical}button{cursor:pointer;margin:5px 4px 0 0}button:disabled{opacity:.5;cursor:default}
     pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;max-height:180px;overflow:auto;margin:6px 0}details{margin-top:8px}
     [data-status]{margin-top:8px;overflow-wrap:anywhere}
-  </style><section><strong>継続補助 v0.3.1</strong>
+  </style><section><strong>継続補助 v0.3.2</strong>
   <label>最大再開回数 <input data-count type="number" min="1" max="5" value="3"></label>
   <label>2回目以降の待機（秒） <input data-delay type="number" min="10" max="120" value="15"></label>
   <textarea data-message rows="4"></textarea><div><button data-start>継続開始</button><button data-stop>停止</button></div>
-  <div data-status role="status">停止中</div><div data-detection></div>
+  <div data-progress>今回の再開回数：0</div><div data-status role="status">停止中</div><div data-detection></div>
   <details><summary>検出診断</summary><pre data-debug></pre><button data-copy>診断をコピー</button></details></section>`;
   document.body.append(host);
   const $ = s => panel.querySelector(s);
@@ -82,28 +82,40 @@
   let job = null;
   let inserting = false;
   const status = s => { $('[data-status]').textContent = s; };
+  const progress = () => { if (job) $('[data-progress]').textContent = '今回の再開回数：' + job.sent + ' / ' + job.max; };
   function halt(reason) {
     job = null;
     status('停止：' + reason);
-    $('[data-start]').disabled = false;
+    $('[data-start]').textContent = '継続開始';
   }
   $('[data-stop]').onclick = () => halt('手動停止');
   $('[data-start]').onclick = () => {
     if (!chatRoute()) return halt('既存チャットで開始してください');
     if (hasWarning()) return halt('警告またはダイアログを閉じてください');
     const detected = detect();
-    if (detected === 'unknown') return halt('画面状態が不明です。検出診断を開いてください');
-    if (detected === 'idle' && !empty(composer())) return halt('既存の下書きを保護するため停止');
+    const previous = job?.path === location.pathname ? job : null;
+    const pending = previous && ['prepared', 'awaiting-start'].includes(previous.state);
+    if (detected === 'unknown' && !pending) return halt('画面状態が不明です。検出診断を開いてください');
     const message = $('[data-message]').value.trim();
     if (!message) return halt('メッセージが空です');
     const max = Number($('[data-count]').value), delay = Number($('[data-delay]').value);
     if (!Number.isInteger(max) || max < 1 || max > 5 || !Number.isInteger(delay) || delay < 10 || delay > 120) return halt('設定範囲外');
+    // An outstanding click belongs to the previous run; do not click again
+    // until its generation start has been observed. Preserve its timeout.
+    const awaiting = previous?.state === 'awaiting-start' && detected !== 'generating';
+    const prepared = previous?.state === 'prepared' && detected !== 'generating';
+    if (prepared && (previous.message !== message || value(composer()) !== previous.message)) return halt('送信準備中の下書きが変更されました。内容を確認してください');
+    if (detected === 'idle' && !prepared && !awaiting && !empty(composer())) return halt('既存の下書きを保護するため停止');
+    const now = Date.now();
     job = { path: location.pathname, max,
       delay: delay * 1000, message, sent: 0,
-      state: detected === 'generating' ? 'generating' : 'cooldown', since: Date.now() - (detected === 'idle' ? delay * 1000 : 0), expires: Date.now() + 60 * 60 * 1000 };
-    $('[data-start]').disabled = true;
-    status(detected === 'generating' ? '生成終了を監視中' : '初回送信を準備中');
-    if (detected === 'idle') safeTick();
+      state: awaiting ? 'awaiting-start' : prepared ? 'prepared' : detected === 'generating' ? 'generating' : 'cooldown',
+      since: awaiting || prepared ? previous.since : now - (detected === 'idle' ? delay * 1000 : 0),
+      expires: now + 60 * 60 * 1000 };
+    $('[data-start]').textContent = '継続開始（回数リセット）';
+    progress();
+    status(awaiting ? '前回送信の生成開始を確認中' : prepared ? '送信ボタン確認中' : detected === 'generating' ? '生成終了を監視中' : '初回送信を準備中');
+    if (!awaiting && !prepared && detected === 'idle') safeTick();
   };
   document.addEventListener('click', e => {
     if (!job || !e.isTrusted || !(e.target instanceof Element)) return;
@@ -132,7 +144,7 @@
       if (generating) return halt('別の回答生成が始まりました');
       if (!el || value(el) !== job.message) return halt('入力内容が変わりました。送信しません');
       if (detected === 'idle' && isEnabled(b)) {
-        job.sent++; job.state = 'awaiting-start'; job.since = now;
+        job.sent++; progress(); job.state = 'awaiting-start'; job.since = now;
         status('再開メッセージを送信 (' + job.sent + '/' + job.max + ')');
         b.click();
         return;
@@ -174,7 +186,7 @@
     job.state = 'prepared';
     job.since = Date.now();
     status('入力済み・送信ボタン確認中');
-    setTimeout(safeTick, 300);
+    setTimeout(() => { if (job === active) safeTick(); }, 300);
   }
   function safeTick() {
     try { tick(); } catch (e) { halt('例外：' + e.message); }
